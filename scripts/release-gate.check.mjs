@@ -54,6 +54,47 @@ it('admits a locked-only warning only while no build compiles that crate', () =>
   chrono.warnings.unmaintained[0].package.version = '0.4.46';
   assert.throws(() => validateNativeAudit(chrono, reviewDay(-1), () => false), /Unreviewed/);
 });
+const dalekVulnerability = (version = '4.1.3', id = 'RUSTSEC-2026-0620') => ({ vulnerabilities: { found: true, count: 1, list: [{ advisory: { id, title: 'Scalar Multiplication Arithmetic Bug in AVX-512 Backend' }, package: { name: 'curve25519-dalek', version }, versions: { patched: ['>=5.1.0'] } }] }, warnings: {} });
+it('admits the exact curve25519-dalek vulnerability only while its proof holds and the review is current', () => {
+  const asked = [];
+  assert.equal(validateNativeAudit(dalekVulnerability(), reviewDay(-1), () => true, key => { asked.push(key); return true; }), 0);
+  assert.deepEqual(asked, ['RUSTSEC-2026-0620:curve25519-dalek:4.1.3']);
+  assert.throws(() => validateNativeAudit(dalekVulnerability(), reviewDay(-1)), /no longer proven unaffected/);
+  assert.throws(() => validateNativeAudit(dalekVulnerability(), reviewDay(-1), () => true, () => 'yes'), /no longer proven unaffected/);
+  assert.throws(() => validateNativeAudit(dalekVulnerability(), reviewDay(-1), () => true, () => { throw new Error('proof broke'); }), /proof broke/);
+  assert.throws(() => validateNativeAudit(dalekVulnerability('4.1.2'), reviewDay(-1), () => true, () => true), /vulnerability found: RUSTSEC-2026-0620:curve25519-dalek:4\.1\.2/);
+  assert.throws(() => validateNativeAudit(dalekVulnerability('4.1.3', 'RUSTSEC-2026-0621'), reviewDay(-1), () => true, () => true), /vulnerability found/);
+  assert.throws(() => validateNativeAudit(dalekVulnerability(), reviewDay(1), () => true, () => true), /expired/);
+  const hidden = dalekVulnerability();
+  hidden.vulnerabilities.count = 2;
+  assert.throws(() => validateNativeAudit(hidden, reviewDay(-1), () => true, () => true), /inconsistent/);
+});
+import { avx512BackendUnbuilt } from './native-advisory-check.mjs';
+it('proves the curve25519-dalek AVX-512 backend unbuilt only on a stable pin without dalek cfg flags', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mesa-dalek-proof-'));
+  const pin = channel => writeFileSync(join(root, 'rust-toolchain.toml'), `[toolchain]\nchannel = "${channel}"\nprofile = "minimal"\n`);
+  try {
+    assert.throws(() => avx512BackendUnbuilt(root, {}), /rust-toolchain\.toml unreadable/);
+    pin('1.96.0');
+    assert.throws(() => avx512BackendUnbuilt(root, {}), /package\.json unreadable/);
+    writeFileSync(join(root, 'package.json'), '{"scripts":{"tauri":"tauri"}}\n');
+    assert.equal(avx512BackendUnbuilt(root, {}), true);
+    for (const channel of ['nightly', 'nightly-2026-11-01', 'beta', 'stable', '1.96.0-nightly']) {
+      pin(channel);
+      assert.throws(() => avx512BackendUnbuilt(root, {}), /exact stable release/, channel);
+    }
+    pin('1.96.0');
+    assert.throws(() => avx512BackendUnbuilt(root, { RUSTFLAGS: '--cfg curve25519_dalek_backend="simd"' }), /RUSTFLAGS sets/);
+    assert.throws(() => avx512BackendUnbuilt(root, { CARGO_ENCODED_RUSTFLAGS: '--cfg\x1fnightly' }), /CARGO_ENCODED_RUSTFLAGS sets/);
+    mkdirSync(join(root, 'src-tauri/.cargo'), { recursive: true });
+    writeFileSync(join(root, 'src-tauri/.cargo/config.toml'), '[build]\nrustflags = ["--cfg", "nightly"]\n');
+    assert.throws(() => avx512BackendUnbuilt(root, {}), /src-tauri\/\.cargo\/config\.toml sets/);
+    rmSync(join(root, 'src-tauri'), { recursive: true });
+    mkdirSync(join(root, '.github/workflows'), { recursive: true });
+    writeFileSync(join(root, '.github/workflows/build.yml'), 'env:\n  RUSTFLAGS: --cfg curve25519_dalek_backend="simd"\n');
+    assert.throws(() => avx512BackendUnbuilt(root, {}), /build\.yml sets/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 import { mkdtempSync, writeFileSync, rmSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -203,6 +244,17 @@ it('prints the cargo audit vulnerability list when the native audit fails', { sk
   const result = runAdvisoryCheck(report, 1);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /vulnerability RUSTSEC-2099-0001 example-crate 1\.2\.3: Example flaw; patched: >=1\.2\.4/);
+});
+it('passes the reviewed curve25519-dalek vulnerability end to end when cargo audit exits 1, and only that one', { skip: process.platform === 'win32' && 'uses a POSIX fake cargo' }, () => {
+  const today = reviewDate(-30);
+  const passed = runAdvisoryCheck(dalekVulnerability(), 1, [], today);
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.match(passed.stdout, /1 reviewed vulnerabilities proven unaffected/);
+  const other = runAdvisoryCheck(dalekVulnerability('4.1.4'), 1, [], today);
+  assert.equal(other.status, 1);
+  assert.match(other.stderr, /vulnerability found: RUSTSEC-2026-0620:curve25519-dalek:4\.1\.4/);
+  assert.equal(runAdvisoryCheck(dalekVulnerability(), 1, [], reviewDate(1)).status, 1);
+  assert.equal(runAdvisoryCheck(dalekVulnerability(), 2, [], today).status, 1);
 });
 it('proves a locked-only warning with cargo tree and fails closed', { skip: process.platform === 'win32' && 'uses a POSIX fake cargo' }, () => {
   const report = { vulnerabilities: { found: false, count: 0, list: [] }, warnings: { unmaintained: [{ advisory: { id: 'RUSTSEC-2026-0543', title: 'chrono is unmaintained' }, package: { name: 'chrono', version: '0.4.45' } }] } };

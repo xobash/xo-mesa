@@ -417,15 +417,22 @@ of the source toolchain trust. Development checkouts are a separate path.
 ## Native advisory review
 
 `node scripts/native-advisory-check.mjs` runs the current registry-backed Cargo
-audit. It rejects vulnerabilities and every unreviewed warning. Only the exact
+audit. It rejects every vulnerability and every unreviewed warning, with one
+exception: `RUSTSEC-2026-0620` for `curve25519-dalek` 4.1.3 exactly (through
+`spake2` 0.4.0), admitted only while a proof holds on every run: the
+`rust-toolchain.toml` pin is one exact stable release and no build input or
+`*RUSTFLAGS` variable sets `cfg(nightly)` or a `curve25519_dalek_backend`, so
+the affected AVX-512 code is not compiled. A failed proof fails the check. Its
+removal path is a stable `spake2` on `curve25519-dalek` 5.1.0 or later. Only the exact
 legacy GTK and `zbus` 5 warning/package/version combinations documented in
 `docs/security.md` are tracked, plus locked-only crates: Cargo locks every
 optional dependency, so the check admits such a warning only while
 `cargo tree` (all targets, features and edge kinds) finds no build that uses
 the crate, and fails when that proof fails. They were last reviewed on
-2026-11-22 against `cargo audit --json`: no vulnerabilities, and the six
-warnings are informational (unmaintained or unsound): five in Linux-only GTK
-and D-Bus chains and one, `chrono`, locked but never compiled.
+2026-11-22 against `cargo audit --json`, and the vulnerability on 2026-12-01:
+one proven-unaffected vulnerability (`curve25519-dalek`), and six informational
+warnings (unmaintained or unsound): five in Linux-only GTK and D-Bus chains and
+one, `chrono`, locked but never compiled.
 The exception expires after 2026-12-21; the weekly `advisory-review` workflow
 fails seven days earlier. A version or advisory change requires review;
 removal needs the supported upstream GTK and D-Bus binding transitions and
@@ -433,7 +440,7 @@ fresh Linux acceptance, not a forced incompatible dependency override.
 
 To re-review before the expiry, run
 `cargo audit --file src-tauri/Cargo.lock --json` and confirm that each tracked
-warning still has no compatible upstream fix. Then remove the exception through
+warning and the vulnerability still have no compatible upstream fix. Then remove the exception through
 the upgrade, or record the new review date in `nativeAdvisoryReview` and in
 this section.
 

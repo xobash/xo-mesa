@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const trackedWarnings = new Set([
   'RUSTSEC-2024-0429:glib:0.18.5:unsound', 'RUSTSEC-2024-0370:proc-macro-error:1.0.4:unmaintained',
@@ -14,13 +16,31 @@ const trackedWarnings = new Set([
 // finds no use on any target, feature or edge kind; a failed proof rejects them.
 // chrono: optional in serde_with (via tauri-utils), never enabled (2026-11-22).
 const lockedOnlyWarnings = new Set(['RUSTSEC-2026-0543:chrono:0.4.45:unmaintained']);
-export const nativeAdvisoryReview = { reviewedOn: '2026-11-22', reviewBy: '2026-12-21', removal: 'Upgrade the complete Tauri/wry/GTK binding chain and repeat Linux native acceptance; move secret-service and the opener/single-instance plugins to zbus 6 once upstream releases them.' };
-export function validateNativeAudit(report, now = new Date(), isCompiled = () => true) {
+// Vulnerabilities are admitted only for an exact advisory:crate:version whose
+// proof holds on every run; a false, thrown or missing proof fails.
+// curve25519-dalek 4.1.3 (spake2 0.4.0, sync pairing), reviewed 2026-12-01: the
+// AVX-512 code is built only under cfg(nightly) (src/backend/mod.rs,
+// src/backend/vector/mod.rs), which its build.rs sets only for a nightly rustc.
+// No fix: curve25519-dalek 4.2.0 is yanked, spake2 0.5 is pre-release only.
+const provenVulnerabilities = new Map([['RUSTSEC-2026-0620:curve25519-dalek:4.1.3', root => avx512BackendUnbuilt(root)]]);
+export const nativeAdvisoryReview = { reviewedOn: '2026-11-22', reviewBy: '2026-12-21', removal: 'Upgrade the complete Tauri/wry/GTK binding chain and repeat Linux native acceptance; move secret-service and the opener/single-instance plugins to zbus 6 once upstream releases them; move spake2 to a stable release on curve25519-dalek >= 5.1.0.' };
+function assertReviewCurrent(now) {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime()) || now.toISOString().slice(0,10) > nativeAdvisoryReview.reviewBy) throw new Error('Tracked native advisory review expired; reassess the compatible upstream upgrade and Linux acceptance.');
+}
+// `proveUnaffected(key)` runs the exception's proof; only `true` admits it.
+export function validateNativeAudit(report, now = new Date(), isCompiled = () => true, proveUnaffected = () => false) {
   if (!report?.vulnerabilities || !report.warnings) throw new Error('Incomplete native audit output.');
-  if (report.vulnerabilities.found || report.vulnerabilities.count || report.vulnerabilities.list?.length) throw new Error('Native dependency vulnerability found.');
+  const { found, count, list } = report.vulnerabilities;
+  if (!Array.isArray(list ?? []) || (list?.length ?? 0) !== (count ?? 0) || Boolean(found) !== (count ?? 0) > 0) throw new Error('Native dependency vulnerability found (inconsistent audit report).');
+  for (const item of list ?? []) {
+    const key = `${item.advisory?.id}:${item.package?.name}:${item.package?.version}`;
+    if (!provenVulnerabilities.has(key)) throw new Error(`Native dependency vulnerability found: ${key}`);
+    assertReviewCurrent(now);
+    if (proveUnaffected(key) !== true) throw new Error(`Reviewed native vulnerability is no longer proven unaffected: ${key}`);
+  }
   for (const [kind, warnings] of Object.entries(report.warnings)) for (const warning of warnings) {
     const key = `${warning.advisory?.id}:${warning.package?.name}:${warning.package?.version}:${kind}`;
-    if (!(now instanceof Date) || !Number.isFinite(now.getTime()) || now.toISOString().slice(0,10) > nativeAdvisoryReview.reviewBy) throw new Error('Tracked native advisory review expired; reassess the compatible upstream upgrade and Linux acceptance.');
+    assertReviewCurrent(now);
     if (trackedWarnings.has(key)) continue;
     if (!lockedOnlyWarnings.has(key)) throw new Error(`Unreviewed native advisory: ${key}`);
     if (isCompiled(warning.package.name, warning.package.version) !== false) throw new Error(`Locked-only native advisory is now compiled: ${key}`);
@@ -34,6 +54,40 @@ export function compiledInNativeBuild(name, version) {
   const run = spawnSync('cargo', ['tree', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--target', 'all', '--all-features', '--edges', 'normal,build,dev', '--prefix', 'none', '--invert', spec], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   if (run.error || run.status !== 0) throw new Error(`Could not prove ${spec} is not compiled (cargo tree exit ${run.status ?? run.signal}).${run.error ? ` ${run.error.message}` : ''}${run.stderr?.trim() ? `\n${run.stderr.trim()}` : ''}`);
   return run.stdout.trim().length > 0;
+}
+// Runs the proof registered for an exact vulnerability key in the checkout at `root`.
+export function proveReviewedVulnerability(key, root = process.cwd()) {
+  const proof = provenVulnerabilities.get(key);
+  if (!proof) throw new Error(`No proof registered for ${key}`);
+  return proof(root);
+}
+const dalekCfg = /curve25519_dalek_backend|--cfg["'\s,=]*nightly\b/;
+const cargoConfigs = ['.cargo/config.toml', '.cargo/config', 'src-tauri/.cargo/config.toml', 'src-tauri/.cargo/config'];
+// Build inputs that could pass rustc flags: Cargo configs, CI workflows, root
+// package/launcher files and build scripts (not checks, which name the cfgs).
+function buildFlagSources(root) {
+  const list = (dir, keep) => existsSync(join(root, dir)) ? readdirSync(join(root, dir)).filter(keep).map(name => join(dir, name)) : [];
+  return [...cargoConfigs.filter(file => existsSync(join(root, file))), 'rust-toolchain.toml', 'package.json',
+    ...list('.github/workflows', name => /\.ya?ml$/.test(name)),
+    ...list('.', name => /^(run|install)\.(sh|cmd|ps1)$/.test(name)),
+    ...list('scripts', name => /\.(sh|ps1|cmd|bat|mjs|js)$/.test(name) && !/\.check\.mjs$/.test(name) && name !== 'native-advisory-check.mjs')];
+}
+// RUSTSEC-2026-0620 proof: the pinned toolchain is an exact stable release (so
+// the crate's build.rs never sets cfg(nightly)) and no build input or rustc flag
+// environment sets cfg(nightly) or a curve25519_dalek_backend. Throws when unprovable.
+export function avx512BackendUnbuilt(root = process.cwd(), env = process.env) {
+  const fail = reason => { throw new Error(`Could not prove the curve25519-dalek AVX-512 backend is unbuilt: ${reason}`); };
+  let toolchain = '';
+  try { toolchain = readFileSync(join(root, 'rust-toolchain.toml'), 'utf8'); } catch (error) { fail(`rust-toolchain.toml unreadable (${error.code || error.message}).`); }
+  const channels = [...toolchain.matchAll(/^\s*channel\s*=\s*"([^"]*)"\s*$/gm)].map(match => match[1]);
+  if (channels.length !== 1 || !/^\d+\.\d+\.\d+$/.test(channels[0])) fail(`rust-toolchain.toml must pin one exact stable release, found ${JSON.stringify(channels)}.`);
+  for (const file of buildFlagSources(root)) {
+    let text = '';
+    try { text = readFileSync(join(root, file), 'utf8'); } catch (error) { fail(`${file} unreadable (${error.code || error.message}).`); }
+    if (dalekCfg.test(text)) fail(`${file} sets cfg(nightly) or curve25519_dalek_backend.`);
+  }
+  for (const [name, value] of Object.entries(env)) if (/RUSTFLAGS$/.test(name) && dalekCfg.test(String(value).replaceAll('\x1f', ' '))) fail(`${name} sets cfg(nightly) or curve25519_dalek_backend.`);
+  return true;
 }
 // Fails once the review date is at most `days` days away (UTC dates).
 export function reviewExpiryWarning(now = new Date(), days = 7) {
@@ -60,8 +114,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     if (flag > 0 && !Number.isInteger(warnDays)) throw new Error('--fail-days-before-expiry needs a whole number of days.');
     if (run.error || !report) throw new Error(`Native registry audit failed.${run.error ? ` ${run.error.message}` : ''}${run.stderr ? `\n${run.stderr.trim()}` : ''}`);
-    if (run.status !== 0) throw new Error(`Native registry audit failed (exit ${run.status ?? run.signal}).${run.stderr?.trim() ? `\n${run.stderr.trim()}` : ''}`);
-    console.log(`Native audit: no vulnerabilities; ${validateNativeAudit(report, new Date(), compiledInNativeBuild)} specifically tracked upstream warnings.`);
+    // cargo audit exits 1 when it reports vulnerabilities; validation decides those.
+    if (run.status !== 0 && !(run.status === 1 && report.vulnerabilities?.found === true)) throw new Error(`Native registry audit failed (exit ${run.status ?? run.signal}).${run.stderr?.trim() ? `\n${run.stderr.trim()}` : ''}`);
+    const tracked = validateNativeAudit(report, new Date(), compiledInNativeBuild, key => proveReviewedVulnerability(key));
+    console.log(`Native audit: ${report.vulnerabilities.list?.length ?? 0} reviewed vulnerabilities proven unaffected; ${tracked} specifically tracked upstream warnings.`);
     const warning = warnDays === null ? null : reviewExpiryWarning(new Date(), warnDays);
     if (warning) throw new Error(warning);
   } catch (error) {
