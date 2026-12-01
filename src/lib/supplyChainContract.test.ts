@@ -48,6 +48,14 @@ describe("JavaScript supply-chain contract", () => {
     }
   });
 
+  it("keeps every cross-spawn install above GHSA-ghv9-86vm-4v8m", () => {
+    const installs = packageNames.filter((key) => installedName(key) === "cross-spawn");
+    expect(installs.length).toBeGreaterThan(0);
+    for (const key of installs) {
+      expect(isAtLeast(packageLock.packages[key].version ?? "0.0.0", [7, 1, 0])).toBe(true);
+    }
+  });
+
   it("keeps linkify-it above the quadratic scan advisory range", () => {
     const version = packageLock.packages["node_modules/linkify-it"]?.version;
 
