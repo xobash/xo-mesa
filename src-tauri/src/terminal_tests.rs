@@ -1175,6 +1175,36 @@ fn an_exited_session_whose_pty_was_closed_still_retires_with_its_code() {
     assert!(!release_exited_master(&sessions, "s"), "retired session");
 }
 
+/// Replies to the pseudoconsole's startup cursor query (`ESC [ 6 n`) as a
+/// terminal does. The pseudoconsole holds the child until it is answered.
+#[cfg(target_os = "windows")]
+struct AnsweringReader<R> {
+    inner: R,
+    reply: mpsc::SyncSender<Vec<u8>>,
+    seen: Vec<u8>,
+    answered: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl<R: Read> Read for AnsweringReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if !self.answered {
+            self.seen.extend_from_slice(&buf[..read]);
+            if self.seen.windows(4).any(|window| window == b"\x1b[6n") {
+                self.answered = true;
+                let _ = self.reply.try_send(b"\x1b[1;1R".to_vec());
+                self.seen.clear();
+            } else {
+                // Keep only what a query split across two reads needs.
+                let keep = self.seen.len().saturating_sub(3);
+                self.seen.drain(..keep);
+            }
+        }
+        Ok(read)
+    }
+}
+
 /// A ConPTY's output pipe ends only when the pseudoconsole closes. A Pi that
 /// exits by itself must still close, retire and report its code.
 #[cfg(target_os = "windows")]
@@ -1196,6 +1226,12 @@ fn a_conpty_child_that_exits_by_itself_is_retired_with_its_code() {
     let reader = pair.master.try_clone_reader().expect("reader");
     let input = spawn_input_writer(pair.master.take_writer().expect("writer"), spawn_thread)
         .expect("writer thread");
+    let reader = AnsweringReader {
+        inner: reader,
+        reply: input.clone(),
+        seen: Vec::new(),
+        answered: false,
+    };
     drop(pair.slave);
     let stream = Arc::new(TerminalStream::new(TerminalHistory::default()));
     let sessions = Arc::new(Mutex::new(HashMap::from([(
