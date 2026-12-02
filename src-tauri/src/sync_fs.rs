@@ -1775,7 +1775,7 @@ impl StagedFile {
         if !fingerprint_matches(&hash_file_streaming(target_path)?, size, hash) {
             return Err(collision_error(target_path));
         }
-        let (tomb_rel, tomb) = unused_tomb(root, rel, 0)?;
+        let (tomb_rel, tomb) = unused_tomb(root, rel)?;
         #[cfg(windows)]
         let _tomb_parents = WindowsParentGuard::acquire(&tomb, true)?;
         #[cfg(not(windows))]
@@ -1820,7 +1820,7 @@ impl StagedFile {
         let Some(tomb) = safe_join(root, tomb_rel) else {
             return changed_during_replace(tomb_rel, "unsafe recovery path");
         };
-        let (spare_rel, spare) = match unused_tomb(root, rel, 16) {
+        let (spare_rel, spare) = match unused_tomb(root, rel) {
             Ok(found) => found,
             Err(error) => return changed_during_replace(tomb_rel, &error.to_string()),
         };
@@ -1938,14 +1938,26 @@ impl StagedReceive {
         Ok(self.staged)
     }
 }
+/// A recovery timestamp later than every one this process handed out before:
+/// the clock, or one past the last stamp when calls come faster than one per
+/// millisecond. A burst of replacements of one file still gets distinct names.
+pub(super) fn next_tomb_stamp() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = now_ms();
+    let next = |last: u64| now.max(last.saturating_add(1));
+    match LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(next(last))) {
+        Ok(last) | Err(last) => next(last),
+    }
+}
+
 /// The `.mesa-trash` name that keeps a replaced sync original, as before.
-fn replacement_tomb_rel(rel: &str, offset: u64) -> String {
+fn replacement_tomb_rel(rel: &str, stamp: u64) -> String {
     let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
     format!(
         "{}{}.mesa-trash/{}-remote--{}",
         parent,
         if parent.is_empty() { "" } else { "/" },
-        now_ms().saturating_add(offset),
+        stamp,
         name,
     )
 }
@@ -1957,8 +1969,9 @@ fn stage_into_tomb(
     rel: &str,
     stage: &RootedTarget,
 ) -> std::io::Result<(String, RootedTarget)> {
-    for offset in 0..16u64 {
-        let tomb_rel = replacement_tomb_rel(rel, offset);
+    // Another process, or an older entry, may hold a name: try a few stamps.
+    for _ in 0..16u64 {
+        let tomb_rel = replacement_tomb_rel(rel, next_tomb_stamp());
         let tomb = RootedTarget::resolve(root, &tomb_rel, true)?;
         match stage.rename_entry_no_replace(&tomb) {
             Ok(()) => return Ok((tomb_rel, tomb)),
@@ -1971,9 +1984,9 @@ fn stage_into_tomb(
 
 /// A recovery name no entry has yet (ReplaceFileW overwrites a backup).
 #[cfg(not(unix))]
-fn unused_tomb(root: &Path, rel: &str, first: u64) -> std::io::Result<(String, PathBuf)> {
-    for offset in first..first + 16 {
-        let tomb_rel = replacement_tomb_rel(rel, offset);
+fn unused_tomb(root: &Path, rel: &str) -> std::io::Result<(String, PathBuf)> {
+    for _ in 0..16u64 {
+        let tomb_rel = replacement_tomb_rel(rel, next_tomb_stamp());
         let tomb = safe_join(root, &tomb_rel)
             .ok_or_else(|| invalid_data("unsafe replacement recovery path"))?;
         if std::fs::symlink_metadata(&tomb).is_err() {

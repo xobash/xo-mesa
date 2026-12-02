@@ -3081,6 +3081,14 @@ fn replacement_never_leaves_the_target_missing() {
     let _ = std::fs::remove_dir_all(&v.0);
 }
 
+/// Recovery names stay distinct when replacements come faster than the
+/// millisecond clock moves: every stamp is later than the one before.
+#[test]
+fn recovery_stamps_are_distinct_within_one_millisecond() {
+    let stamps: Vec<u64> = (0..1_000).map(|_| next_tomb_stamp()).collect();
+    assert!(stamps.windows(2).all(|pair| pair[1] > pair[0]));
+}
+
 /// A local edit that lands between the precondition and the exchange goes
 /// back to the target and the replacement reports a conflict.
 #[cfg(unix)]
