@@ -122,12 +122,70 @@ pub fn is_not_downloaded(attributes: u32) -> bool {
 /// plans any change.
 pub const NOT_DOWNLOADED_SYNC_ERROR: &str = "file is online-only (not downloaded from cloud storage); make this folder available offline (OneDrive: Always keep on this device; iCloud Drive: Keep Downloaded), then sync again";
 
+/// Path length, in UTF-16 units, from which a plain Win32 path call fails
+/// (`MAX_PATH` is 260 with the terminator; a folder path must leave room for
+/// an 8.3 name).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const LONG_PATH_UNITS: usize = 248;
+
+/// The `\\?\` form of an absolute, normalized Windows path of
+/// `LONG_PATH_UNITS` or more units, which Win32 calls accept at any length.
+/// `None` for a shorter path, a relative one, or one already in a `\\?\`
+/// or `\\.\` form.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn long_path_form(path: &[u16]) -> Option<Vec<u16>> {
+    const SEP: u16 = b'\\' as u16;
+    if path.len() < LONG_PATH_UNITS {
+        return None;
+    }
+    let is = |index: usize, unit: u8| path.get(index) == Some(&u16::from(unit));
+    let mut out = vec![SEP, SEP, u16::from(b'?'), SEP];
+    if is(0, b'\\') && is(1, b'\\') {
+        if is(2, b'?') || is(2, b'.') {
+            return None;
+        }
+        // `\\server\share\..` becomes `\\?\UNC\server\share\..`.
+        out.extend("UNC\\".encode_utf16());
+        out.extend_from_slice(path.get(2..)?);
+        return Some(out);
+    }
+    let drive = path
+        .first()
+        .and_then(|unit| u8::try_from(*unit).ok())
+        .is_some_and(|letter| letter.is_ascii_alphabetic());
+    if !(drive && is(1, b':') && is(2, b'\\')) {
+        return None;
+    }
+    out.extend_from_slice(path);
+    Some(out)
+}
+
+/// `path` as a NUL-terminated wide string for a Win32 call. A long path is
+/// made absolute and passed in its `\\?\` form; Rust's own file calls do
+/// the same, so saves, moves and replacements work past 260 characters.
+#[cfg(windows)]
+pub fn wide_path(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let plain: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let mut wide = if plain.len() < LONG_PATH_UNITS {
+        plain
+    } else {
+        std::path::absolute(path)
+            .ok()
+            .and_then(|absolute| {
+                long_path_form(&absolute.as_os_str().encode_wide().collect::<Vec<u16>>())
+            })
+            .unwrap_or(plain)
+    };
+    wide.push(0);
+    wide
+}
+
 /// Attributes for `path` without opening it, so a cloud file is not recalled.
 #[cfg(windows)]
 pub fn path_attributes(path: &std::path::Path) -> Option<u32> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let wide = wide_path(path);
     // SAFETY: `wide` is NUL-terminated and outlives the call.
     let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
     (attributes != INVALID_FILE_ATTRIBUTES).then_some(attributes)
@@ -226,11 +284,10 @@ pub fn sync_directory(_dir: &std::path::Path) -> io::Result<()> {
 pub fn hide_control_entry(path: &std::path::Path) {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileAttributesW, SetFileAttributesW, INVALID_FILE_ATTRIBUTES,
         };
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let wide = wide_path(path);
         // SAFETY: `wide` is a NUL-terminated path that outlives both calls.
         unsafe {
             let current = GetFileAttributesW(wide.as_ptr());

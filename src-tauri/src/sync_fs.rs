@@ -434,16 +434,13 @@ pub(super) fn platform_exclusive_publish(
     from: &Path,
     to: &Path,
 ) -> Result<(), ExclusivePublishError> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
         ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
     };
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
 
-    let mut from_wide: Vec<u16> = from.as_os_str().encode_wide().collect();
-    let mut to_wide: Vec<u16> = to.as_os_str().encode_wide().collect();
-    from_wide.push(0);
-    to_wide.push(0);
+    let from_wide = super::platform_fs::wide_path(from);
+    let to_wide = super::platform_fs::wide_path(to);
     // The replacement flag is deliberately absent. MoveFileExW therefore
     // fails if another writer already created the destination. A failed move
     // changes nothing, so a short antivirus or indexer lock is retried.

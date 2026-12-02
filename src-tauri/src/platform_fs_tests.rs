@@ -207,3 +207,30 @@ fn a_local_file_is_never_reported_online_only() {
     assert!(!path_is_not_downloaded(&dir.join("missing.md")));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Win32 path calls refuse a plain path of 260 characters or more; the
+/// `\\?\` form has no such limit. Short, relative and already-prefixed
+/// paths are left alone.
+#[test]
+fn long_windows_paths_take_the_verbatim_form() {
+    let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let text = |units: Vec<u16>| String::from_utf16(&units).unwrap();
+    let long = "x".repeat(LONG_PATH_UNITS);
+    assert_eq!(long_path_form(&units(r"C:\Vault\note.md")), None);
+    assert_eq!(
+        long_path_form(&units(&format!(r"C:\Vault\{long}.md"))).map(text),
+        Some(format!(r"\\?\C:\Vault\{long}.md"))
+    );
+    assert_eq!(
+        long_path_form(&units(&format!(r"\\nas\share\{long}.md"))).map(text),
+        Some(format!(r"\\?\UNC\nas\share\{long}.md"))
+    );
+    assert_eq!(long_path_form(&units(&format!(r"\\?\C:\{long}.md"))), None);
+    assert_eq!(long_path_form(&units(&format!(r"\\.\pipe\{long}"))), None);
+    assert_eq!(long_path_form(&units(&format!(r"folder\{long}.md"))), None);
+    assert_eq!(long_path_form(&units(&format!(r"C:{long}.md"))), None);
+    // One unit under the limit stays plain.
+    let edge = format!(r"C:\{}", "y".repeat(LONG_PATH_UNITS - 4));
+    assert_eq!(edge.len(), LONG_PATH_UNITS - 1);
+    assert_eq!(long_path_form(&units(&edge)), None);
+}

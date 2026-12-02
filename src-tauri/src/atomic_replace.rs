@@ -113,14 +113,8 @@ pub(crate) fn replace_preserving(from: &Path, to: &Path, displaced: &Path) -> io
 #[cfg(windows)]
 pub(crate) fn replace_preserving(from: &Path, to: &Path, displaced: &Path) -> io::Result<()> {
     use super::platform_fs;
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<u16>>()
-    };
+    let wide = platform_fs::wide_path;
     let (from_wide, to_wide, displaced_wide) = (wide(from), wide(to), wide(displaced));
     let replace_once = || {
         // SAFETY: all three paths are NUL-terminated and outlive the call.
