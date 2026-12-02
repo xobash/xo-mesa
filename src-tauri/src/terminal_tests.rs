@@ -1214,20 +1214,29 @@ fn a_conpty_child_that_exits_by_itself_is_retired_with_its_code() {
         },
     )])));
     spawn_reader(reader, Arc::clone(&stream)).expect("reader thread");
-    let watched = Arc::clone(&sessions);
+    // Each step reached, so a stall names the step that did not happen.
+    let steps = Arc::new(Mutex::new(Vec::<String>::new()));
+    let step = |steps: &Arc<Mutex<Vec<String>>>, text: String| steps.lock().unwrap().push(text);
+    let (watched, watch_steps) = (Arc::clone(&sessions), Arc::clone(&steps));
     spawn_exit_watcher(exit, move || {
-        release_exited_master(&watched, "s");
+        step(&watch_steps, "child exited".into());
+        let released = release_exited_master(&watched, "s");
+        step(&watch_steps, format!("pty closed: {released}"));
     })
     .expect("exit watcher");
     let (done, finished) = mpsc::channel();
-    let flushed = Arc::clone(&sessions);
+    let (flushed, flush_steps) = (Arc::clone(&sessions), Arc::clone(&steps));
     thread::spawn(move || {
         while !next_output_batch(&stream).is_empty() {}
+        step(&flush_steps, "output ended".into());
         let _ = done.send(retire_exited_session(&flushed, "s"));
     });
+    let retired = finished.recv_timeout(Duration::from_secs(10));
     assert_eq!(
-        finished.recv_timeout(Duration::from_secs(10)),
-        Ok(Some(Some(3)))
+        retired,
+        Ok(Some(Some(3))),
+        "steps reached: {:?}",
+        steps.lock().unwrap()
     );
     assert!(sessions.lock().unwrap().is_empty());
 }
