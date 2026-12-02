@@ -101,15 +101,17 @@ test('npm run typecheck covers every TypeScript file in scripts/', () => {
   assert.ok(scripts.includes('scripts/document-fuzz.entry.ts'));
   assert.deepEqual(scripts.filter(file => !included.has(file) && !included.has('scripts')), []);
 });
-test('the minimatch override keeps every locked copy above the globparts advisory', () => {
+test('the minimatch override keeps every locked copy above its advisories', () => {
   // GHSA-g3hv-75wg-m249 affects minimatch >=7.0.0 <11.0.1, every 10.x included.
+  // GHSA-cf2h-pxjq-68xw affects 11.0.0 to 11.0.6 (quadratic pattern compile).
   // eslint and typescript-eslint still ask for ^10.2, so without the override
   // the lock resolves 10.x and `npm audit --audit-level=moderate` fails CI.
+  assert.equal(JSON.parse(read('package.json')).overrides.minimatch, '^11.0.7');
   const lock = JSON.parse(read('package-lock.json'));
   const copies = Object.entries(lock.packages).filter(([path]) => /(?:^|\/)node_modules\/minimatch$/.test(path));
   assert.ok(copies.length > 0);
   for (const [path, { version }] of copies) {
     const [major, minor, patch] = version.split('.').map(Number);
-    assert.ok(major > 11 || (major === 11 && (minor > 0 || patch >= 1)), `${path} ${version}`);
+    assert.ok(major > 11 || (major === 11 && (minor > 0 || patch >= 7)), `${path} ${version}`);
   }
 });
