@@ -3,6 +3,7 @@ import { placeCaretAtEnd } from "../lib/caretAtEnd";
 import { clamp } from "../lib/clamp";
 import { columnLetters } from "../lib/cellRef";
 import { visibleCodeLineRange } from "../lib/codeWindow";
+import { cappedRowWindow, cappedScrollTopFor, needsCappedSpacer, ROW_SPACER_LIMIT_PX } from "../lib/scrollWindow";
 import { useScrollViewport } from "./useScrollViewport";
 
 // The one windowed cell grid, shared by the CSV/TSV table and the
@@ -15,6 +16,7 @@ const TABLE_ROW_HEIGHT = 26;
 const GRID_ROW_HEADER_WIDTH = 56;
 const DEFAULT_COLUMN_WIDTH = 160;
 const COLUMN_OVERSCAN = 2;
+const ROW_OVERSCAN = 12;
 
 export interface GridCursor { row: number; col: number }
 
@@ -88,6 +90,7 @@ export function DataGrid(props: DataGridProps) {
   const frozenC = Math.min(frozenColumns, columnCount);
   const frozenWidth = offsets[frozenC];
   const rowHeight = TABLE_ROW_HEIGHT;
+  const bodyRows = Math.max(0, rowCount - frozenR);
 
   const setCursor = (next: GridCursor | null) => {
     setCursorState(next);
@@ -118,7 +121,15 @@ export function DataGrid(props: DataGridProps) {
     const top = (next.row - frozenR) * rowHeight;
     const viewTop = el.scrollTop;
     const viewHeight = el.clientHeight - rowHeight * (1 + frozenR);
-    if (next.row >= frozenR) {
+    if (next.row >= frozenR && needsCappedSpacer(bodyRows, rowHeight, ROW_SPACER_LIMIT_PX)) {
+      // Capped spacer: scroll so the row is the first or last whole row in view.
+      const body = next.row - frozenR;
+      const bodyHeight = Math.max(rowHeight, viewHeight);
+      const shown = Math.max(1, Math.floor(bodyHeight / rowHeight));
+      const first = cappedRowWindow(bodyRows, viewTop, bodyHeight, rowHeight, 0, ROW_SPACER_LIMIT_PX)?.firstVisible ?? 0;
+      if (body < first) el.scrollTop = cappedScrollTopFor(body, bodyRows, bodyHeight, rowHeight, ROW_SPACER_LIMIT_PX);
+      else if (body >= first + shown) el.scrollTop = cappedScrollTopFor(body - shown + 1, bodyRows, bodyHeight, rowHeight, ROW_SPACER_LIMIT_PX);
+    } else if (next.row >= frozenR) {
       if (top < viewTop) el.scrollTop = top;
       else if (top + rowHeight > viewTop + viewHeight) el.scrollTop = top + rowHeight - viewHeight;
     }
@@ -188,8 +199,12 @@ export function DataGrid(props: DataGridProps) {
     }
   };
 
-  const bodyRows = Math.max(0, rowCount - frozenR);
-  const range = visibleCodeLineRange(bodyRows, viewport.scrollTop, viewport.height, rowHeight);
+  // Above the browser element-height limit the spacer is capped and scroll
+  // maps proportionally onto the rows; below it rows sit at exact pixels.
+  const capped = cappedRowWindow(bodyRows, viewport.scrollTop, Math.max(rowHeight, viewport.height - rowHeight * (1 + frozenR)), rowHeight, ROW_OVERSCAN, ROW_SPACER_LIMIT_PX);
+  const range = capped ?? visibleCodeLineRange(bodyRows, viewport.scrollTop, viewport.height, rowHeight, ROW_OVERSCAN);
+  const spacerHeight = capped ? capped.spacerHeight : bodyRows * rowHeight;
+  const bodyTop = (row: number) => capped ? capped.top + (row - frozenR - capped.start) * rowHeight : (row - frozenR) * rowHeight;
   const firstCol = Math.max(frozenC, firstColumnAt(offsets, viewport.scrollLeft + frozenWidth) - COLUMN_OVERSCAN);
   let lastCol = firstCol;
   const rightEdge = viewport.scrollLeft + frozenWidth + viewport.width;
@@ -298,8 +313,8 @@ export function DataGrid(props: DataGridProps) {
           </div>
           {Array.from({ length: frozenR }, (_, row) => renderRow(row, (row + 1) * rowHeight))}
         </div>
-        <div className="table-editor-spacer" style={{ height: bodyRows * rowHeight, width: totalWidth }}>
-          {visible.map((row) => renderRow(row, (row - frozenR) * rowHeight))}
+        <div className="table-editor-spacer" style={{ height: spacerHeight, width: totalWidth }}>
+          {visible.map((row) => renderRow(row, bodyTop(row)))}
         </div>
       </div>
     </div>

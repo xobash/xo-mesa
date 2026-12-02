@@ -8,7 +8,7 @@ const io = vi.hoisted(() => ({
   save: vi.fn(async (_job: { bytes: Uint8Array; expected: Uint8Array | null }) => undefined),
   confirm: vi.fn(async () => true),
   adoptSaved: vi.fn(),
-  file: { path: '/v/Letter.rtf', name: 'Letter.rtf', mtime: 1 } as { path: string; name: string; mtime: number },
+  file: { path: '/v/Letter.rtf', name: 'Letter.rtf', mtime: 1 } as { path: string; name: string; mtime: number; size?: number },
 }));
 vi.mock('../store', () => ({ useAppStore: (select: (s: Record<string, unknown>) => unknown) => select({ fileFor: () => io.file, adoptSavedBytes: io.adoptSaved }) }));
 vi.mock('../lib/confirmAction', () => ({ confirmAction: io.confirm }));
@@ -160,4 +160,11 @@ it('shares unchanged paragraphs between undo snapshots and reads a very long par
   // 200,000 characters in one paragraph: more than one call can take as arguments.
   const long = [{ ...previous[0], items: Array.from({ length: 200_000 }, () => char('x')) }, previous[1]];
   expect(unitsOf(long)).toHaveLength(200_000 + 1 + previous[1].items.length);
+});
+
+it('refuses an RTF file above the editor limit by its known size without reading it', async () => {
+  io.file = { ...io.file, size: 400 * 1024 * 1024 };
+  await act(async () => root.render(<RtfView rel="Letter.rtf" editable onDirtyChange={onDirty} />));
+  await vi.waitFor(() => expect(host.textContent).toContain('This RTF file is larger than'));
+  expect(io.read).not.toHaveBeenCalled();
 });

@@ -40,7 +40,7 @@ pub enum JournalOperationKind {
     Restore,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncJournal {
     pub version: u32,
     pub device: String,
@@ -73,7 +73,40 @@ pub struct SyncJournal {
     pub retired_peers: Vec<String>,
     #[serde(default)]
     pub retired_fingerprints: Vec<String>,
+    /// The stored parts that hold `known` and `peer_bases`
+    /// (`sync_journal_store.rs`). Local state, set only when the journal file
+    /// is read: it is never serialized with the journal, so a journal from a
+    /// peer cannot carry one.
+    #[serde(skip)]
+    pub(super) parts: PartRefs,
+    /// Which of the two file lists this value holds. A list that is not held
+    /// is empty here and keeps its stored part on save.
+    #[serde(skip)]
+    pub(super) held: HeldParts,
 }
+
+/// Equal content: every stored field and the part references. `held` is not
+/// content; it says how much of the stored journal a value loaded, and a list
+/// that is not held compares as the empty list it is in memory.
+impl PartialEq for SyncJournal {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.device == other.device
+            && self.next_sequence == other.next_sequence
+            && self.operations == other.operations
+            && self.applied == other.applied
+            && self.acked_by == other.acked_by
+            && self.peers_seen == other.peers_seen
+            && self.known == other.known
+            && self.peer_bases == other.peer_bases
+            && self.peer_bindings == other.peer_bindings
+            && self.retired_peers == other.retired_peers
+            && self.retired_fingerprints == other.retired_fingerprints
+            && self.parts == other.parts
+    }
+}
+
+impl Eq for SyncJournal {}
 
 pub(super) fn deserialize_peer_bindings<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -112,6 +145,8 @@ impl SyncJournal {
             peer_bindings: HashMap::new(),
             retired_peers: Vec::new(),
             retired_fingerprints: Vec::new(),
+            parts: PartRefs::default(),
+            held: HeldParts::ALL,
         }
     }
 }
@@ -138,24 +173,71 @@ pub(crate) fn journal_guard() -> std::io::Result<MutexGuard<'static, ()>> {
         .map_err(|_| std::io::Error::other("sync journal coordinator poisoned"))
 }
 
-pub(super) fn load_journal_unlocked(root: &Path) -> std::io::Result<SyncJournal> {
-    load_journal_with_state(root).map(|(journal, _)| journal)
-}
-
-/// Load for a read-modify-save step. The second value is the journal as the
-/// file holds it, or `None` when the file is missing or the load repaired it,
-/// so `save_journal_if_changed` can skip a save that would change nothing.
+/// Load for a read-modify-save step with the file lists in `want`. The second
+/// value is the journal as the file holds it, or `None` when the file is
+/// missing or the load repaired it, so `save_journal_if_changed` can skip a
+/// save that would change nothing.
+///
+/// The value may hold more than `want` (a journal file from before parts
+/// existed carries both lists itself): read `held`, not `want`, to know.
 pub(super) fn load_journal_for_update(
     root: &Path,
+    want: HeldParts,
 ) -> std::io::Result<(SyncJournal, Option<SyncJournal>)> {
-    let (journal, stored) = load_journal_with_state(root)?;
+    let (journal, stored) = load_journal_with_state(root, want)?;
     let on_disk = stored.then(|| journal.clone());
     Ok((journal, on_disk))
 }
 
+/// Fills the file lists of a journal just parsed from `body`. Lists inside
+/// the journal file itself (a file from before parts existed) are taken as
+/// they are, all held, and move to parts at the next save. Otherwise each
+/// list in `want` comes from its part; a missing or damaged part is an empty
+/// list (`read_part`).
+fn resolve_file_lists(
+    root: &Path,
+    body: &[u8],
+    journal: &mut SyncJournal,
+    want: HeldParts,
+) -> std::io::Result<()> {
+    journal.parts = stored_part_refs(body);
+    if !journal.known.is_empty() || !journal.peer_bases.is_empty() {
+        journal.held = HeldParts::ALL;
+        if journal.known.is_empty() {
+            if let Some(digest) = journal.parts.known.clone() {
+                journal.known = read_part(root, &digest)?.unwrap_or_default();
+            }
+        }
+        for (fingerprint, digest) in journal.parts.peer_bases.clone() {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                journal.peer_bases.entry(fingerprint)
+            {
+                slot.insert(read_part(root, &digest)?.unwrap_or_default());
+            }
+        }
+        return Ok(());
+    }
+    journal.held = want;
+    if want.known {
+        if let Some(digest) = journal.parts.known.clone() {
+            journal.known = read_part(root, &digest)?.unwrap_or_default();
+        }
+    }
+    if want.peer_bases {
+        for (fingerprint, digest) in journal.parts.peer_bases.clone() {
+            let base = read_part(root, &digest)?.unwrap_or_default();
+            journal.peer_bases.insert(fingerprint, base);
+        }
+    }
+    Ok(())
+}
+
 /// The flag is true only when the returned value is exactly what the file
 /// holds.
-fn load_journal_with_state(root: &Path) -> std::io::Result<(SyncJournal, bool)> {
+pub(super) fn load_journal_with_state(
+    root: &Path,
+    want: HeldParts,
+) -> std::io::Result<(SyncJournal, bool)> {
     #[cfg(windows)]
     let _root_guard = WindowsParentGuard::acquire(&root.join(JOURNAL_FILE), false)?;
     let path = journal_path(root);
@@ -176,6 +258,7 @@ fn load_journal_with_state(root: &Path) -> std::io::Result<(SyncJournal, bool)> 
             format!("invalid Mesa sync journal: {error}"),
         )
     })?;
+    resolve_file_lists(root, &body, &mut journal, want)?;
     let dropped = drop_unexchangeable_records(&mut journal);
     let mut stored = true;
     if journal.version == 1 {
@@ -373,16 +456,24 @@ pub fn accept_peer_journal(journal: &mut SyncJournal, label: &str) -> std::io::R
     validate_journal(journal, label)
 }
 
-pub fn load_journal(root: &Path) -> std::io::Result<SyncJournal> {
+/// The journal for sending to a peer: operations, acknowledgements and peer
+/// records. The file lists never travel, so their parts are not read.
+pub fn load_journal_for_wire(root: &Path) -> std::io::Result<SyncJournal> {
     let _guard = journal_guard()?;
-    load_journal_unlocked(root)
+    load_journal_with_state(root, HeldParts::CORE).map(|(journal, _)| journal)
 }
 
+/// The common base stored for one peer; only that peer's part is read.
 pub fn peer_baseline(root: &Path, fingerprint: &str) -> std::io::Result<Vec<JournalEntry>> {
-    Ok(load_journal(root)?
-        .peer_bases
-        .remove(fingerprint)
-        .unwrap_or_default())
+    let _guard = journal_guard()?;
+    let (mut journal, _) = load_journal_with_state(root, HeldParts::CORE)?;
+    if journal.held.peer_bases {
+        return Ok(journal.peer_bases.remove(fingerprint).unwrap_or_default());
+    }
+    match journal.parts.peer_bases.get(fingerprint) {
+        Some(digest) => Ok(read_part(root, digest)?.unwrap_or_default()),
+        None => Ok(Vec::new()),
+    }
 }
 
 pub fn save_peer_baseline(
@@ -411,7 +502,7 @@ fn store_peer_baseline(
     require_binding: bool,
 ) -> std::io::Result<()> {
     let _guard = journal_guard()?;
-    let (mut journal, on_disk) = load_journal_for_update(root)?;
+    let (mut journal, on_disk) = load_journal_for_update(root, HeldParts::CORE)?;
     if require_binding
         && (!journal.peer_bindings.contains_key(fingerprint)
             || journal
@@ -421,12 +512,31 @@ fn store_peer_baseline(
     {
         return Err(invalid_data("sync base requires a journal exchange first"));
     }
-    if !journal.peer_bases.contains_key(fingerprint)
-        && journal.peer_bases.len() >= MAX_JOURNAL_PEERS
-    {
+    let (stored, count) = if journal.held.peer_bases {
+        (
+            journal.peer_bases.contains_key(fingerprint),
+            journal.peer_bases.len(),
+        )
+    } else {
+        (
+            journal.parts.peer_bases.contains_key(fingerprint),
+            journal.parts.peer_bases.len(),
+        )
+    };
+    if !stored && count >= MAX_JOURNAL_PEERS {
         return Err(invalid_data("too many peer sync bases"));
     }
-    journal.peer_bases.insert(fingerprint.to_string(), common);
+    if journal.held.peer_bases {
+        journal.peer_bases.insert(fingerprint.to_string(), common);
+    } else {
+        // Only this peer's part changes: it is in place before the journal
+        // that names it is saved, and the other bases are not read.
+        let digest = write_part(root, &common)?;
+        journal
+            .parts
+            .peer_bases
+            .insert(fingerprint.to_string(), digest);
+    }
     save_journal_if_changed(root, journal, on_disk.as_ref())?;
     Ok(())
 }
@@ -455,30 +565,64 @@ struct WireJournal<'a> {
 #[derive(Serialize)]
 struct EmptyObject {}
 
+impl<'a> WireJournal<'a> {
+    fn of(journal: &'a SyncJournal) -> Self {
+        Self {
+            version: journal.version,
+            device: &journal.device,
+            next_sequence: journal.next_sequence,
+            operations: &journal.operations,
+            applied: &journal.applied,
+            acked_by: &journal.acked_by,
+            peers_seen: &journal.peers_seen,
+            known: [],
+            peer_bases: EmptyObject {},
+            peer_bindings: EmptyObject {},
+            retired_peers: [],
+            retired_fingerprints: [],
+        }
+    }
+}
+
+const WIRE_LIMIT_MESSAGE: &str = "Journal operation backlog exceeds the 32 MiB exchange limit";
+
 /// The baseline is local crash-reconstruction state, not peer intent. Omitting
 /// it keeps a 12,000-file idle journal small without weakening reconciliation.
 pub fn journal_wire_bytes(journal: &SyncJournal) -> std::io::Result<Vec<u8>> {
-    let wire = WireJournal {
-        version: journal.version,
-        device: &journal.device,
-        next_sequence: journal.next_sequence,
-        operations: &journal.operations,
-        applied: &journal.applied,
-        acked_by: &journal.acked_by,
-        peers_seen: &journal.peers_seen,
-        known: [],
-        peer_bases: EmptyObject {},
-        peer_bindings: EmptyObject {},
-        retired_peers: [],
-        retired_fingerprints: [],
-    };
-    let bytes = serde_json::to_vec(&wire).map_err(|error| invalid_data(error.to_string()))?;
+    let bytes = serde_json::to_vec(&WireJournal::of(journal))
+        .map_err(|error| invalid_data(error.to_string()))?;
     if bytes.len() > MAX_JOURNAL_WIRE_BYTES {
-        return Err(invalid_data(
-            "Journal operation backlog exceeds the 32 MiB exchange limit",
-        ));
+        return Err(invalid_data(WIRE_LIMIT_MESSAGE));
     }
     Ok(bytes)
+}
+
+/// Counts written bytes and keeps none.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A journal every later load and exchange accepts: the limits
+/// `validate_journal` checks and the exchange size limit. Checked before
+/// any save, so a stored journal always loads.
+pub(super) fn check_storable(journal: &SyncJournal) -> std::io::Result<()> {
+    validate_journal(journal, "Mesa sync journal")?;
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, &WireJournal::of(journal))
+        .map_err(|error| invalid_data(error.to_string()))?;
+    if count.0 > MAX_JOURNAL_WIRE_BYTES {
+        return Err(invalid_data(WIRE_LIMIT_MESSAGE));
+    }
+    Ok(())
 }
 
 pub fn bind_journal_peer(
@@ -488,7 +632,14 @@ pub fn bind_journal_peer(
     reactivate: bool,
 ) -> std::io::Result<()> {
     let _guard = journal_guard()?;
-    let (mut journal, on_disk) = load_journal_for_update(root)?;
+    let (mut journal, on_disk) = load_journal_for_update(root, HeldParts::CORE)?;
+    bind_peer_in(&mut journal, fingerprint, device, reactivate);
+    save_journal_if_changed(root, journal, on_disk.as_ref())?;
+    Ok(())
+}
+
+/// Record that `device` exchanged a journal under TLS identity `fingerprint`.
+fn bind_peer_in(journal: &mut SyncJournal, fingerprint: &str, device: &str, reactivate: bool) {
     push_unique(
         journal
             .peer_bindings
@@ -509,10 +660,8 @@ pub fn bind_journal_peer(
         push_unique(&mut journal.retired_peers, device);
     } else {
         journal.retired_peers.retain(|peer| peer != device);
-        note_peer_seen(&mut journal, device);
+        note_peer_seen(journal, device);
     }
-    save_journal_if_changed(root, journal, on_disk.as_ref())?;
-    Ok(())
 }
 
 pub fn retire_journal_peers(root: &Path, fingerprints: &[String]) -> std::io::Result<()> {
@@ -520,7 +669,7 @@ pub fn retire_journal_peers(root: &Path, fingerprints: &[String]) -> std::io::Re
         return Ok(());
     }
     let _guard = journal_guard()?;
-    let mut journal = load_journal_unlocked(root)?;
+    let (mut journal, _) = load_journal_with_state(root, HeldParts::CORE)?;
     // Old journals did not associate their random participant IDs with a TLS
     // identity. Never guess which offline participant a settings row represents.
     let has_unbound_participants = journal.peers_seen.iter().any(|device| {
@@ -540,6 +689,10 @@ pub fn retire_journal_peers(root: &Path, fingerprints: &[String]) -> std::io::Re
     }
     for fingerprint in fingerprints {
         push_unique(&mut journal.retired_fingerprints, fingerprint);
+        // A retired peer's common base is never used again; the save then
+        // removes its part.
+        journal.parts.peer_bases.remove(fingerprint);
+        journal.peer_bases.remove(fingerprint);
         if let Some(devices) = journal.peer_bindings.get(fingerprint).cloned() {
             for device in devices {
                 push_unique(&mut journal.retired_peers, device.clone());
@@ -548,7 +701,7 @@ pub fn retire_journal_peers(root: &Path, fingerprints: &[String]) -> std::io::Re
             }
         }
     }
-    save_journal_unlocked(root, &journal)?;
+    save_journal_if_changed(root, journal, None)?;
     Ok(())
 }
 
@@ -752,11 +905,65 @@ pub(super) fn save_journal_unlocked(
     save_journal_if_changed(root, journal.clone(), None)
 }
 
+/// The digest of the part that holds `entries`. `prior` is the same list as
+/// the journal file held it and its stored digest: when the list is unchanged
+/// its part is already in place and nothing is written.
+fn part_for(
+    root: &Path,
+    entries: &[JournalEntry],
+    prior: Option<(&[JournalEntry], &String)>,
+) -> std::io::Result<String> {
+    match prior {
+        Some((old, digest)) if old == entries => Ok(digest.clone()),
+        _ => write_part(root, entries),
+    }
+}
+
+/// Stores the file lists `saved` holds as parts and returns the references
+/// for its journal file. A list that is not held keeps its reference.
+fn store_held_parts(
+    root: &Path,
+    saved: &SyncJournal,
+    on_disk: Option<&SyncJournal>,
+) -> std::io::Result<PartRefs> {
+    let mut refs = saved.parts.clone();
+    if saved.held.known {
+        let prior = on_disk
+            .filter(|disk| disk.held.known)
+            .and_then(|disk| Some((disk.known.as_slice(), disk.parts.known.as_ref()?)));
+        refs.known = if saved.known.is_empty() {
+            None
+        } else {
+            Some(part_for(root, &saved.known, prior)?)
+        };
+    }
+    if saved.held.peer_bases {
+        let mut bases = HashMap::with_capacity(saved.peer_bases.len());
+        for (fingerprint, entries) in &saved.peer_bases {
+            let prior = on_disk
+                .filter(|disk| disk.held.peer_bases)
+                .and_then(|disk| {
+                    Some((
+                        disk.peer_bases.get(fingerprint)?.as_slice(),
+                        disk.parts.peer_bases.get(fingerprint)?,
+                    ))
+                });
+            bases.insert(fingerprint.clone(), part_for(root, entries, prior)?);
+        }
+        refs.peer_bases = bases;
+    }
+    Ok(refs)
+}
+
 /// Save the compacted journal unless it equals `on_disk` (from
 /// `load_journal_for_update`). A sync run with no changes then rewrites and
 /// flushes nothing. Returns the compacted journal in both cases. It takes the
 /// journal by value: a read-modify-save step is done with it, and a copy
 /// would hold a second full manifest.
+///
+/// Order: changed file lists are stored as parts first, then the journal
+/// file that names them replaces the old one, then parts nothing names are
+/// removed. The journal file is the commit point (`sync_journal_store.rs`).
 pub(super) fn save_journal_if_changed(
     root: &Path,
     mut saved: SyncJournal,
@@ -766,30 +973,20 @@ pub(super) fn save_journal_if_changed(
     if on_disk == Some(&saved) {
         return Ok(saved);
     }
+    check_storable(&saved).map_err(|error| {
+        invalid_data(format!(
+            "The sync journal was not saved and stays as it was: {error}"
+        ))
+    })?;
     #[cfg(windows)]
     let _root_guard = WindowsParentGuard::acquire(&root.join(JOURNAL_FILE), false)?;
-    let path = journal_path(root);
-    let tmp = root.join(format!(".mesa-sync-journal-{:x}.tmp", now_ms()));
-    let bytes = serde_json::to_vec(&saved)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
-    drop(file);
-    // The journal is Mesa-owned control state; the rename carries the hidden
-    // attribute to it. An indexer or antivirus may hold the old journal for a
-    // moment on Windows, so the replace retries those locks.
-    platform_fs::hide_control_entry(&tmp);
-    if let Err(error) =
-        written.and_then(|()| platform_fs::retry_transient_lock(|| std::fs::rename(&tmp, &path)))
-    {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    // The rename is durable only once its directory entry is flushed.
-    platform_fs::sync_directory(root)?;
+    let refs = store_held_parts(root, &saved, on_disk)?;
+    let bytes = stored_journal_bytes(&saved, &refs)?;
+    write_control_file(root, &journal_path(root), &bytes)?;
+    // Every written save sweeps: an interrupted save can leave a temporary
+    // even when no file list changes.
+    remove_unused_control_files(root, &refs);
+    saved.parts = refs;
     Ok(saved)
 }
 
@@ -874,13 +1071,66 @@ pub(super) fn append_operation(
     });
 }
 
+/// True when a reconcile of `manifest` can change nothing: the known list is
+/// exactly the manifest's peer-visible entries in order, so no file appeared,
+/// vanished or changed, and this device has no delete in the journal that a
+/// reappeared file could turn into a restore. The usual sync of a quiet vault
+/// then skips the lookup tables over every file.
+fn manifest_is_known(journal: &SyncJournal, manifest: &[ManifestEntry]) -> bool {
+    let mut known = journal.known.iter().peekable();
+    for entry in manifest {
+        let same = known.peek().is_some_and(|old| {
+            old.rel == entry.rel && old.size == entry.size && old.hash == entry.hash
+        });
+        if same {
+            known.next();
+        } else if is_peer_rel(&entry.rel) {
+            // A peer-visible file that is not the next known entry.
+            return false;
+        }
+        // Otherwise the walk listed a name peers refuse; it is never known.
+    }
+    known.next().is_none()
+        && !journal
+            .operations
+            .iter()
+            .any(|op| op.device == journal.device && op.kind == JournalOperationKind::Delete)
+}
+
+/// A reconciled journal and, when the pass could not record its deletes and
+/// renames, a warning for the sync log.
+pub struct Reconciled {
+    pub journal: SyncJournal,
+    pub warning: Option<String>,
+}
+
+/// [`reconcile_journal_noting`] without its warning, for tests.
+#[cfg(test)]
+pub fn reconcile_journal(root: &Path, manifest: &[ManifestEntry]) -> std::io::Result<SyncJournal> {
+    reconcile_journal_noting(root, manifest).map(|reconciled| reconciled.journal)
+}
+
 /// Reconcile the durable snapshot with the current manifest. A deleted entry
 /// becomes a tombstone. A unique same-byte disappearance/appearance becomes a
 /// rename; ambiguous copies deliberately remain delete + add so content is not
-/// guessed away.
-pub fn reconcile_journal(root: &Path, manifest: &[ManifestEntry]) -> std::io::Result<SyncJournal> {
+/// guessed away. When this pass's operations would
+/// take the journal past its limits, none of them is recorded and the
+/// snapshot becomes the current manifest: the safe first-sync state, where
+/// other devices keep their copies and send them back.
+fn reconcile_journal_noting(
+    root: &Path,
+    manifest: &[ManifestEntry],
+) -> std::io::Result<Reconciled> {
     let _guard = journal_guard()?;
-    let (mut journal, on_disk) = load_journal_for_update(root)?;
+    let (mut journal, on_disk) = load_journal_for_update(root, HeldParts::KNOWN)?;
+    if manifest_is_known(&journal, manifest) {
+        let journal = save_journal_if_changed(root, journal, on_disk.as_ref())?;
+        return Ok(Reconciled {
+            journal,
+            warning: None,
+        });
+    }
+    let first_new_sequence = journal.next_sequence;
     let current: HashMap<&str, &ManifestEntry> = manifest
         .iter()
         .map(|entry| (entry.rel.as_str(), entry))
@@ -969,7 +1219,31 @@ pub fn reconcile_journal(root: &Path, manifest: &[ManifestEntry]) -> std::io::Re
             hash: entry.hash.clone(),
         })
         .collect();
-    save_journal_if_changed(root, journal, on_disk.as_ref())
+    let warning = drop_pass_beyond_limits(&mut journal, first_new_sequence);
+    let journal = save_journal_if_changed(root, journal, on_disk.as_ref())?;
+    Ok(Reconciled { journal, warning })
+}
+
+/// Removes this pass's operations (this device, sequence from `first`) when
+/// the journal with them could not be stored, and says so.
+fn drop_pass_beyond_limits(journal: &mut SyncJournal, first: u64) -> Option<String> {
+    if journal.next_sequence == first {
+        return None;
+    }
+    compact_journal(journal);
+    if check_storable(journal).is_ok() {
+        return None;
+    }
+    let device = journal.device.clone();
+    let before = journal.operations.len();
+    journal
+        .operations
+        .retain(|op| op.device != device || op.sequence < first);
+    journal.next_sequence = first;
+    Some(format!(
+        "{} deletes and renames are more than one sync journal can hold; none were recorded, so other devices keep those files and send them back",
+        before.saturating_sub(journal.operations.len())
+    ))
 }
 
 /// Reconciliation is destructive intent generation.  A scan that could not
@@ -980,12 +1254,15 @@ pub fn reconcile_complete_journal(
     root: &Path,
     manifest: &[ManifestEntry],
     scan_errors: &[(String, String)],
-) -> std::io::Result<SyncJournal> {
+) -> std::io::Result<Reconciled> {
     if scan_errors.is_empty() {
-        reconcile_journal(root, manifest)
+        reconcile_journal_noting(root, manifest)
     } else {
         let _guard = journal_guard()?;
-        load_journal_unlocked(root)
+        load_journal_with_state(root, HeldParts::CORE).map(|(journal, _)| Reconciled {
+            journal,
+            warning: None,
+        })
     }
 }
 
@@ -1009,9 +1286,39 @@ pub fn apply_incoming_journal(
     root: &Path,
     incoming: &SyncJournal,
 ) -> std::io::Result<(SyncJournal, Vec<JournalOperationOutcome>)> {
+    apply_bound_incoming_journal(root, None, incoming)
+}
+
+/// `apply_incoming_journal` for a journal that arrived under the TLS identity
+/// `sender`: the binding of `incoming.device` to it and the apply are one
+/// load and one save. As with the two separate steps, the binding is stored
+/// even when the journal itself is refused.
+pub fn apply_bound_incoming_journal(
+    root: &Path,
+    sender: Option<&str>,
+    incoming: &SyncJournal,
+) -> std::io::Result<(SyncJournal, Vec<JournalOperationOutcome>)> {
     let _guard = journal_guard()?;
-    let (mut local, on_disk) = load_journal_for_update(root)?;
-    merge_remote_into(&mut local, incoming)?;
+    let (mut local, on_disk) = load_journal_for_update(root, HeldParts::CORE)?;
+    if let Some(fingerprint) = sender {
+        bind_peer_in(&mut local, fingerprint, &incoming.device, false);
+    }
+    let merged = merge_remote_into(&mut local, incoming).and_then(|()| {
+        // Refuse before any operation runs when the merged journal could not
+        // be stored; the stored journal stays as it was.
+        compact_journal(&mut local);
+        check_storable(&local)
+    });
+    if let Err(refused) = merged {
+        if let Some(fingerprint) = sender {
+            // The merge may have changed `local` before it failed: store the
+            // binding alone, from the file as it is.
+            let (mut bound, on_disk) = load_journal_for_update(root, HeldParts::CORE)?;
+            bind_peer_in(&mut bound, fingerprint, &incoming.device, false);
+            save_journal_if_changed(root, bound, on_disk.as_ref())?;
+        }
+        return Err(refused);
+    }
     let applied: HashSet<&str> = local.applied.iter().map(String::as_str).collect();
     let mut pending: Vec<_> = incoming
         .operations
@@ -1063,6 +1370,15 @@ pub fn move_file_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `Applied` when the step changed the vault, else `AlreadyApplied`.
+fn applied_if(changed: bool) -> JournalApply {
+    if changed {
+        JournalApply::Applied
+    } else {
+        JournalApply::AlreadyApplied
+    }
 }
 
 /// A source changed after its check was moved back; report it as a conflict.
@@ -1196,6 +1512,18 @@ pub fn apply_journal_operation(
                         if fingerprint_matches(&source, op.size, &op.hash)
                             && fingerprint_matches(&target, op.size, &op.hash) =>
                     {
+                        if same_entry_paths(&from, &to)? {
+                            // One entry under two spellings: change the
+                            // spelling, never remove. Renaming an ancestor
+                            // folder needs it unheld; each step holds its own
+                            // parents.
+                            #[cfg(windows)]
+                            {
+                                drop(_target_parents);
+                                drop(_source_parents);
+                            }
+                            return Ok(applied_if(respell_paths(root, &op.from, to_rel)?));
+                        }
                         std::fs::remove_file(&from)?;
                         Ok(JournalApply::AlreadyApplied)
                     }
@@ -1320,6 +1648,11 @@ pub(super) fn apply_journal_operation_rooted(
                         && fingerprint_matches(&target, op.size, &op.hash) =>
                 {
                     let from = from.ok_or_else(|| invalid_data("journal source vanished"))?;
+                    if from.same_entry(&to)? {
+                        // One entry under two spellings (letter case or
+                        // Unicode form): change the spelling, never unlink.
+                        return Ok(applied_if(RootedTarget::respell(root, &op.from, to_rel)?));
+                    }
                     from.unlink(&from.name)?;
                     Ok(JournalApply::AlreadyApplied)
                 }

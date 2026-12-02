@@ -1810,3 +1810,232 @@ fn manifest_probe_reports_count_and_total_size_only() {
         u64::MAX
     );
 }
+
+/// The second full scan of a sync run is needed only when the peer's journal
+/// ran an operation here; an empty result means no file was touched.
+#[test]
+fn second_scan_follows_only_a_peer_operation() {
+    assert!(!peer_operations_ran(&[]));
+    let operation = sync_core::JournalOperation {
+        id: "peer:1".into(),
+        device: "peer".into(),
+        sequence: 1,
+        at_ms: 0,
+        kind: sync_core::JournalOperationKind::Delete,
+        from: "note.md".into(),
+        to: None,
+        size: 1,
+        hash: "00".repeat(32),
+    };
+    for result in [
+        Ok(sync_core::JournalApply::Applied),
+        Ok(sync_core::JournalApply::AlreadyApplied),
+        Ok(sync_core::JournalApply::Conflict),
+        Err("could not move".to_string()),
+    ] {
+        assert!(peer_operations_ran(&[sync_core::JournalOperationOutcome {
+            operation: operation.clone(),
+            result,
+        }]));
+    }
+}
+
+/// A research publication waits for sync work that is still writing, even
+/// after the request that started it has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exclusive_access_waits_for_blocking_work_after_its_request_ends() {
+    let root = std::env::temp_dir().join(format!("mesa-lease-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = RequestLease::new(crate::vaulttransaction::access(&root).await.unwrap());
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let work = lease.spawn_blocking(move || {
+        let _ = wait.recv();
+    });
+    // The request ends and drops its future; the blocking work keeps running.
+    drop(lease);
+    drop(work);
+    let exclusive = tokio::spawn(crate::vaulttransaction::exclusive_access());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!exclusive.is_finished());
+    release.send(()).unwrap();
+    let granted = tokio::time::timeout(Duration::from_secs(10), exclusive).await;
+    drop(granted.unwrap().unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Journal delivery waits for the upload and the peer's apply: longer for a
+/// larger body and more operations, never without bound.
+#[test]
+fn journal_delivery_timeout_grows_with_body_and_operations_and_is_capped() {
+    let empty = journal_delivery_timeout(0, 0);
+    assert!(empty >= Duration::from_secs(30));
+    assert!(journal_delivery_timeout(32 * 1024 * 1024, 0) > empty);
+    assert!(journal_delivery_timeout(0, 10_000) > journal_delivery_timeout(0, 10));
+    assert!(journal_delivery_timeout(0, 10_000) > Duration::from_secs(60));
+    assert_eq!(
+        journal_delivery_timeout(usize::MAX, usize::MAX),
+        JOURNAL_DELIVERY_MAX
+    );
+    assert!(JOURNAL_DELIVERY_MAX <= Duration::from_secs(60 * 60));
+}
+
+/// A rescan follows when this device's own server changed the vault between
+/// the first scan and the end of the journal exchange.
+#[test]
+fn a_served_vault_change_after_the_scan_forces_a_rescan() {
+    assert!(!rescan_needed(&[], 7, 7));
+    assert!(rescan_needed(&[], 7, 8));
+    let mark = served_vault_changes();
+    let dir = std::env::temp_dir().join(format!("mesa-served-change-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gone.md"), b"gone").unwrap();
+    let mut incoming: sync_core::SyncJournal = serde_json::from_str(
+        r#"{"version":2,"device":"peer","next_sequence":2,"operations":[],"known":[]}"#,
+    )
+    .unwrap();
+    incoming.operations.push(sync_core::JournalOperation {
+        id: "peer:1".into(),
+        device: "peer".into(),
+        sequence: 1,
+        at_ms: 0,
+        kind: sync_core::JournalOperationKind::Delete,
+        from: "gone.md".into(),
+        to: None,
+        size: 4,
+        hash: crate::hex::sha256_hex(b"gone"),
+    });
+    let (_, outcomes) = apply_served_journal(&dir, None, &mut incoming).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert!(!dir.join("gone.md").exists());
+    assert!(rescan_needed(&[], mark, served_vault_changes()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A request may wait for its reply longer than the transfer stall limit:
+/// the peer builds a manifest or applies a journal before it answers, and
+/// only the request's own total timeout bounds that wait.
+#[tokio::test]
+async fn a_reply_may_take_longer_than_any_stall_limit() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let address = server.server_addr().to_ip().unwrap();
+    let handle = std::thread::spawn(move || {
+        let request = server.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        request
+            .respond(tiny_http::Response::from_string("late"))
+            .unwrap();
+    });
+    let client = build_pinned_client(None, Arc::new(Mutex::new(None))).unwrap();
+    // reqwest's client-wide read timeout starts at send and is not reset
+    // before the reply, so it must stay unset (its Debug form lists it).
+    assert!(!format!("{client:?}").contains("read_timeout"));
+    let reply = client
+        .get(format!("http://{address}/sync/manifest"))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.text().await.unwrap(), "late");
+    handle.join().unwrap();
+}
+
+/// The upload watchdog reports a stall only while the body is still being
+/// sent and nothing moved for the whole limit.
+#[test]
+fn an_upload_stalls_only_without_progress_while_its_body_is_being_sent() {
+    let limit = Duration::from_secs(60);
+    let ms = Duration::from_millis;
+    assert_eq!(stall_check(ms(0), 0, 100, limit), StallCheck::Wait(limit));
+    assert_eq!(
+        stall_check(ms(59_000), 50, 100, limit),
+        StallCheck::Wait(ms(1_000))
+    );
+    assert_eq!(stall_check(limit, 50, 100, limit), StallCheck::Stalled);
+    assert_eq!(stall_check(ms(90_000), 99, 100, limit), StallCheck::Stalled);
+    // The peer verifies and commits a finished body before it replies.
+    assert_eq!(
+        stall_check(ms(90_000), 100, 100, limit),
+        StallCheck::BodySent
+    );
+    assert_eq!(stall_check(ms(0), 0, 0, limit), StallCheck::BodySent);
+
+    let progress = UploadProgress::start();
+    progress.mark(40);
+    progress.mark(60);
+    assert_eq!(progress.state().1, 100);
+}
+
+/// The upload path end to end. A peer that accepts the connection and stops
+/// reading mid-body is reported as stalled; a peer that took the whole body
+/// and is slow to reply is left to the request's total timeout; a peer that
+/// reads steadily gets the file.
+#[tokio::test]
+async fn an_upload_to_a_peer_that_stops_reading_is_reported_as_stalled() {
+    let dir = std::env::temp_dir().join(format!("mesa-upload-stall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Larger than the loopback socket buffers, so the peer must read it.
+    const LARGE: u64 = 32 * 1024 * 1024;
+    const SMALL: u64 = 64 * 1024;
+    let large = dir.join("large.bin");
+    std::fs::write(&large, vec![7u8; LARGE as usize]).unwrap();
+    let small = dir.join("small.bin");
+    std::fs::write(&small, vec![7u8; SMALL as usize]).unwrap();
+    let client = build_pinned_client(None, Arc::new(Mutex::new(None))).unwrap();
+    // Accepts connections and holds them open without reading or replying.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_address = listener.local_addr().unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let silent = std::thread::spawn(move || {
+        let first = listener.accept().unwrap();
+        let second = listener.accept().unwrap();
+        let _ = held.recv();
+        drop((first, second));
+    });
+    let upload = |path: &Path, address: std::net::SocketAddr, size: u64, total: Duration| {
+        let progress = UploadProgress::start();
+        let request = client
+            .put(format!("http://{address}/sync/file"))
+            .timeout(total)
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .body(upload_body(std::fs::File::open(path).unwrap(), &progress));
+        (request, progress)
+    };
+
+    // Mid-body: the watchdog fires long before the 60 s total timeout.
+    let (request, progress) = upload(&large, silent_address, LARGE, Duration::from_secs(60));
+    let started = Instant::now();
+    let result = send_upload(request, &progress, LARGE, Duration::from_millis(500)).await;
+    assert_eq!(result.err().as_deref(), Some(TRANSFER_STALLED));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(progress.state().1 < LARGE);
+
+    // Whole body handed over: the short stall limit no longer applies, and
+    // the total timeout ends the wait.
+    let (request, progress) = upload(&small, silent_address, SMALL, Duration::from_millis(1500));
+    let started = Instant::now();
+    let result = send_upload(request, &progress, SMALL, Duration::from_millis(100)).await;
+    assert!(result.is_err());
+    assert!(started.elapsed() >= Duration::from_millis(1400));
+    release.send(()).unwrap();
+    silent.join().unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let address = server.server_addr().to_ip().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut request = server.recv().unwrap();
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(request.as_reader(), &mut body).unwrap();
+        request.respond(tiny_http::Response::empty(200)).unwrap();
+        body.len() as u64
+    });
+    let (request, progress) = upload(&large, address, LARGE, Duration::from_secs(120));
+    let reply = send_upload(request, &progress, LARGE, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(reply.status().is_success());
+    assert_eq!(reader.join().unwrap(), LARGE);
+    assert_eq!(progress.state().1, LARGE);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

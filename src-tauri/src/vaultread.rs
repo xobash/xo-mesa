@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// a real length here: a file that large would have failed the read anyway.
 const READ_FAILED: u32 = u32::MAX;
 const READ_SKIPPED: u32 = u32::MAX - 1;
-/// An online-only cloud file (OneDrive Files On-Demand) left unread so that
-/// background indexing never downloads the vault. Opening the note still loads
-/// it through the ordinary read, which downloads on demand.
+/// An online-only cloud file (OneDrive Files On-Demand, an evicted iCloud
+/// Drive file) left unread so that background indexing never downloads the
+/// vault. Opening the note still loads it through the ordinary read, which
+/// downloads on demand.
 const READ_OFFLINE: u32 = u32::MAX - 2;
 const DEFAULT_MAX_TEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Requests above this are refused; the frontend sends at most 64 paths.
@@ -285,10 +286,10 @@ pub async fn vault_read_bytes(
     .map_err(|e| e.to_string())?
 }
 
-/// Refusal for an online-only cloud file (OneDrive Files On-Demand). Reading
+/// Refusal for an online-only cloud file (OneDrive, iCloud Drive). Reading
 /// it would download it, so bytes and range reads refuse before opening.
 /// `src/lib/vaultByteRead.ts` recognises the `online-only:` prefix.
-pub(crate) const ONLINE_ONLY_READ: &str = "online-only: This file is stored only in the cloud. Download it to this device (for example, choose Always keep on this device), then open it again.";
+pub(crate) const ONLINE_ONLY_READ: &str = "online-only: This file is stored only in the cloud. Download it to this device (OneDrive: Always keep on this device; iCloud Drive: Keep Downloaded), then open it again.";
 
 fn online_only(path: &Path) -> bool {
     #[cfg(test)]

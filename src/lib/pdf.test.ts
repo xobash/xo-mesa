@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { PDFDocument, PDFHexString, StandardFonts } from "pdf-lib";
+import { PDFDocument, PDFHexString, PDFName, PDFString, StandardFonts } from "pdf-lib";
 import {
   rotatePage,
   deletePage,
@@ -163,6 +163,53 @@ describe("pdf editing core", () => {
     fields = await getFormFields(bytes);
     expect(fields.find((f) => f.name === "fullName")!.value).toBe("Ada Lovelace");
     expect(fields.find((f) => f.name === "agree")!.value).toBe("true");
+  });
+
+  it("refuses a form whose fields share kids, before listing or saving it", async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage();
+    const ctx = doc.context;
+    // Each level lists the next one twice: 2^24 fields from a few kilobytes.
+    let child = ctx.register(ctx.obj({ T: PDFString.of("leaf"), FT: PDFName.of("Tx") }));
+    for (let i = 0; i < 24; i++) child = ctx.register(ctx.obj({ T: PDFString.of(`n${i}`), Kids: [child, child] }));
+    doc.catalog.set(PDFName.of("AcroForm"), ctx.obj({ Fields: [child] }));
+    const bytes = await doc.save({ updateFieldAppearances: false });
+    await expect(getFormFields(bytes)).rejects.toThrow(/form fields/);
+    await expect(setFormField(bytes, "leaf", "x")).rejects.toThrow(/form fields/);
+    await expect(rotatePage(bytes, 0, 90)).rejects.toThrow(/form fields/);
+  });
+
+  it("still reads a form that lists one field twice", async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage();
+    const ctx = doc.context;
+    const field = ctx.register(ctx.obj({ T: PDFString.of("twice"), FT: PDFName.of("Tx") }));
+    doc.catalog.set(PDFName.of("AcroForm"), ctx.obj({ Fields: [field, field] }));
+    const bytes = await doc.save({ updateFieldAppearances: false });
+    expect((await getFormFields(bytes)).map((f) => f.name)).toEqual(["twice", "twice"]);
+    await expect(rotatePage(bytes, 0, 90)).resolves.toBeInstanceOf(Uint8Array);
+  });
+
+  it("refuses a form whose kids loop back to their parent", async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage();
+    const ctx = doc.context;
+    const parent = ctx.nextRef();
+    const child = ctx.register(ctx.obj({ T: PDFString.of("c"), Kids: [parent] }));
+    ctx.assign(parent, ctx.obj({ T: PDFString.of("p"), Kids: [child] }));
+    doc.catalog.set(PDFName.of("AcroForm"), ctx.obj({ Fields: [parent] }));
+    const bytes = await doc.save({ updateFieldAppearances: false });
+    await expect(getFormFields(bytes)).rejects.toThrow(/form fields/);
+  });
+
+  it("lists the fields of a radio group whose widgets are kids", async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([300, 300]);
+    const radio = doc.getForm().createRadioGroup("choice");
+    radio.addOptionToPage("a", page, { x: 20, y: 200, width: 14, height: 14 });
+    radio.addOptionToPage("b", page, { x: 60, y: 200, width: 14, height: 14 });
+    const fields = await getFormFields(await doc.save());
+    expect(fields).toEqual([{ name: "choice", type: "radio", value: "", options: ["a", "b"] }]);
   });
 
   it("explains which characters the standard fonts cannot render", async () => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { verifyRelease, requiredChecks } from './release-gate.mjs';
 import { validateAcceptance, candidateProducts } from './release-acceptance.mjs';
 import { matrixTargets, requiredWorkflows } from './native-acceptance-contract.mjs';
-import { WINDOWS_TARGET, releaseTargetDir } from './tauri-targets.mjs';
+import { MACOS_RELEASE_TARGET, releaseTargetDir } from './tauri-targets.mjs';
 const sha = 'a'.repeat(40), tag = 'v0.1.0', hash = 'b'.repeat(64);
 function api(overrides = {}) {
   const responses = { [`contents/package.json?ref=${sha}`]: { content: Buffer.from(JSON.stringify({ version: "0.1.0" })).toString("base64") }, [`git/ref/tags/${tag}`]: { object: { type: 'tag', sha: 'c'.repeat(40) } }, [`git/tags/${'c'.repeat(40)}`]: { object: { type: 'commit', sha }, verification: { verified: true } }, 'branches/main': { protected: true, commit: { sha } }, [`compare/${sha}...${sha}`]: { status: 'identical' }, [`actions/workflows/build.yml/runs?head_sha=${sha}&status=success&per_page=100`]: { workflow_runs: [{ id: 1, head_sha: sha, head_branch: 'main', event: 'push', conclusion: 'success' }] }, 'actions/runs/1/jobs?per_page=100': { jobs: requiredChecks.map(name => ({ name, conclusion: 'success' })) }, ...overrides };
@@ -93,6 +93,51 @@ it('proves the curve25519-dalek AVX-512 backend unbuilt only on a stable pin wit
     mkdirSync(join(root, '.github/workflows'), { recursive: true });
     writeFileSync(join(root, '.github/workflows/build.yml'), 'env:\n  RUSTFLAGS: --cfg curve25519_dalek_backend="simd"\n');
     assert.throws(() => avx512BackendUnbuilt(root, {}), /build\.yml sets/);
+    rmSync(join(root, '.github'), { recursive: true });
+    assert.equal(avx512BackendUnbuilt(root, {}), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// The crate's build.rs sets cfg(nightly) from the rustc it is compiled with,
+// so anything that selects another compiler voids the stable-pin proof.
+it('fails the curve25519-dalek proof when the build can select a nightly compiler', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mesa-dalek-toolchain-'));
+  writeFileSync(join(root, 'rust-toolchain.toml'), '[toolchain]\nchannel = "1.96.0"\n');
+  writeFileSync(join(root, 'package.json'), '{"scripts":{"tauri":"tauri"}}\n');
+  const workflow = (name, text) => {
+    mkdirSync(join(root, '.github/workflows'), { recursive: true });
+    writeFileSync(join(root, '.github/workflows', name), text);
+  };
+  try {
+    assert.equal(avx512BackendUnbuilt(root, { RUSTUP_TOOLCHAIN: '1.96.0', RUSTC_WRAPPER: '' }), true);
+    assert.equal(avx512BackendUnbuilt(root, { RUSTUP_TOOLCHAIN: '1.96.0-x86_64-unknown-linux-gnu' }), true);
+    for (const value of ['nightly', 'nightly-2026-10-06', 'stable', '1.95.0', '1.96.0-nightly']) {
+      assert.throws(() => avx512BackendUnbuilt(root, { RUSTUP_TOOLCHAIN: value }), /RUSTUP_TOOLCHAIN selects/, value);
+    }
+    for (const name of ['RUSTC', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC', 'CARGO_BUILD_RUSTC_WRAPPER']) {
+      assert.throws(() => avx512BackendUnbuilt(root, { [name]: '/opt/rust-nightly/bin/rustc' }), new RegExp(`${name} selects`), name);
+    }
+    for (const file of ['rust-toolchain', 'src-tauri/rust-toolchain', 'src-tauri/rust-toolchain.toml']) {
+      mkdirSync(join(root, 'src-tauri'), { recursive: true });
+      writeFileSync(join(root, file), 'nightly\n');
+      assert.throws(() => avx512BackendUnbuilt(root, {}), /overrides the root rust-toolchain\.toml/, file);
+      rmSync(join(root, file));
+    }
+    mkdirSync(join(root, '.cargo'), { recursive: true });
+    writeFileSync(join(root, '.cargo/config.toml'), '[build]\nrustc-wrapper = "nightly-rustc"\n');
+    assert.throws(() => avx512BackendUnbuilt(root, {}), /config\.toml selects a compiler/);
+    rmSync(join(root, '.cargo'), { recursive: true });
+    workflow('build.yml', 'steps:\n  - run: cargo +nightly tauri build\n');
+    assert.throws(() => avx512BackendUnbuilt(root, {}), /build\.yml runs cargo \+nightly/);
+    workflow('build.yml', 'steps:\n  - run: cargo +1.96.0 build --locked\n');
+    assert.equal(avx512BackendUnbuilt(root, {}), true);
+    workflow('parser-fuzz.yml', 'steps:\n  - run: cargo +1.96.0 install cargo-fuzz\n  - run: cargo +nightly-2026-10-06 fuzz run sync_input\n');
+    assert.equal(avx512BackendUnbuilt(root, {}), true);
+    workflow('parser-fuzz.yml', 'steps:\n  - run: cargo +nightly-2026-10-06 build --release\n');
+    assert.throws(() => avx512BackendUnbuilt(root, {}), /parser-fuzz\.yml runs cargo \+nightly-2026-10-06/);
+    rmSync(join(root, '.github/workflows/parser-fuzz.yml'));
+    workflow('release.yml', 'steps:\n  - run: cargo +nightly-2026-10-06 fuzz run sync_input\n');
+    assert.throws(() => avx512BackendUnbuilt(root, {}), /release\.yml runs cargo \+nightly/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -137,9 +182,23 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 it('CI builds and tests Windows the way release does; the Windows frontend job cannot fail the run', () => {
   const build = readFileSync(fileURLToPath(new URL('../.github/workflows/build.yml', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
-  // The desktop job builds the release target triple and uploads from its folder.
-  assert.match(build, new RegExp(`matrix\\.name == 'windows' && '--target ${WINDOWS_TARGET} --bundles msi,nsis'`));
-  assert.ok(build.includes(`${releaseTargetDir('windows')}/bundle/**/*`));
+  // The desktop job builds each platform with the command its release runs
+  // (the launcher and native bundlers, no wrapper action) and uploads from
+  // the release folder. The launcher adds the Windows target triple and bundles.
+  const desktopJob = build.slice(build.indexOf('\n  desktop:\n'));
+  assert.match(desktopJob, /\n {6}- name: Build the desktop app\n {8}run: npm run mesa:build -- \$\{\{ matrix\.args \}\}\n/);
+  assert.doesNotMatch(build, /tauri-action/);
+  assert.match(desktopJob, /name: windows\n {12}args: ''\n/);
+  assert.match(desktopJob, new RegExp(`name: macos\\n {12}args: --target ${MACOS_RELEASE_TARGET}\\n`));
+  assert.match(desktopJob, /name: linux\n {12}args: --bundles appimage,deb\n/);
+  const launcher = readFileSync(fileURLToPath(new URL('./dev.mjs', import.meta.url)), 'utf8');
+  assert.match(launcher, /tauriArgs\.push\("--target", WINDOWS_TARGET\);/);
+  assert.match(launcher, /tauriArgs\.push\("--bundles", "msi", "nsis"\);/);
+  for (const platform of ['windows', 'macos']) assert.ok(build.includes(`${releaseTargetDir(platform)}/bundle/**/*`), platform);
+  assert.ok(build.includes(`${releaseTargetDir('linux')}/bundle/**/*`));
+  // The Linux release builds the same two bundles.
+  const candidate = readFileSync(fileURLToPath(new URL('../.github/workflows/release-candidate.yml', import.meta.url)), 'utf8');
+  assert.match(candidate, /npm run mesa:build -- --bundles appimage,deb /);
   // Stock Windows runs the JS gates, and the installer check runs under PowerShell 7.
   const windowsJob = build.slice(build.indexOf('\n  frontend-windows:\n'), build.indexOf('\n  rust:\n'));
   assert.match(windowsJob, /runs-on: windows-latest\n/);

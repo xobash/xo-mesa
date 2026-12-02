@@ -137,8 +137,16 @@ interface Frame {
   /** True until the group's first control or text token is seen. */
   fresh: boolean;
   /** Set when this frame opened an atom. */
-  atom: { start: number; fmt: RtfFormat; word: string; text: string } | null;
+  atom: Atom | null;
+  /** The nearest enclosing atom, so text inside it is found in O(1). */
+  atomRef: Atom | null;
 }
+
+interface Atom { start: number; fmt: RtfFormat; word: string; text: string }
+
+/** Deeper groups are not modelled: the file opens read-only and their
+ *  content is skipped, so frame memory stays bounded. */
+export const RTF_MAX_GROUP_DEPTH = 4096;
 
 interface Tok {
   kind: "open" | "close" | "word" | "sym" | "hex" | "text" | "raw";
@@ -196,7 +204,9 @@ class Parser {
   endInsert = -1;
   endFmt = defaultFormat();
   atomId = 0;
-  frame: Frame = { fmt: defaultFormat(), para: defaultParagraph(), uc: 1, dest: "body", fresh: false, atom: null };
+  frame: Frame = { fmt: defaultFormat(), para: defaultParagraph(), uc: 1, dest: "body", fresh: false, atom: null, atomRef: null };
+  /** Groups opened past `RTF_MAX_GROUP_DEPTH` and not yet closed. */
+  overflow = 0;
 
   constructor(readonly src: string) {}
 
@@ -237,6 +247,9 @@ class Parser {
 
   /** Apply one token; returns the next read offset (`\u` fallbacks and `\bin` move it). */
   token(tok: Tok, next: number): number {
+    if (this.overflow > 0 && tok.kind !== "open" && tok.kind !== "close") {
+      return tok.kind === "word" && tok.word === "bin" ? this.binary(tok, next) : next;
+    }
     switch (tok.kind) {
       case "open": this.open(); return next;
       case "close": this.close(tok); return next;
@@ -249,12 +262,22 @@ class Parser {
   }
 
   open(): void {
+    if (this.overflow > 0 || this.stack.length >= RTF_MAX_GROUP_DEPTH) {
+      this.refuse(`its groups are nested more than ${RTF_MAX_GROUP_DEPTH} deep`);
+      this.overflow++;
+      return;
+    }
     this.stack.push(this.frame);
     const parent = this.frame;
-    this.frame = { fmt: { ...parent.fmt }, para: { ...parent.para }, uc: parent.uc, dest: parent.dest, fresh: true, atom: null };
+    this.frame = { fmt: { ...parent.fmt }, para: { ...parent.para }, uc: parent.uc, dest: parent.dest, fresh: true,
+      atom: null, atomRef: parent.atom ?? parent.atomRef };
   }
 
   close(tok: Tok): void {
+    if (this.overflow > 0) {
+      this.overflow--;
+      return;
+    }
     const done = this.frame;
     const parent = this.stack.pop();
     if (!parent) {
@@ -285,10 +308,8 @@ class Parser {
     else if (f.dest === "fonttbl") this.fontText(ch);
   }
 
-  atomFrame(): Frame["atom"] {
-    if (this.frame.atom) return this.frame.atom;
-    for (let k = this.stack.length - 1; k >= 0; k--) if (this.stack[k].atom) return this.stack[k].atom;
-    return null;
+  atomFrame(): Atom | null {
+    return this.frame.atom ?? this.frame.atomRef;
   }
 
   text(tok: Tok, ch: string): void {

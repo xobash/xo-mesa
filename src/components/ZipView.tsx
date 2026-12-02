@@ -3,7 +3,7 @@ import type { VaultFile } from "../types";
 import { formatBytes } from "../lib/formatBytes";
 import { localISO, localTime } from "../lib/daily";
 import { detectFileType } from "../lib/fileSniff";
-import { ByteSource, memoryRangeReader } from "../lib/byteSource";
+import { ByteSource, FileChangedError, memoryRangeReader } from "../lib/byteSource";
 import { ByteWindowCache } from "../lib/hexView";
 import { readVaultRange } from "../lib/vaultByteRead";
 import { listZipArchive, readZipEntry, type ZipListing, type ZipViewEntry } from "../lib/zipView";
@@ -17,7 +17,7 @@ const ROW_HEIGHT = 26;
 type Preview =
   | { entry: ZipViewEntry; text: string }
   | { entry: ZipViewEntry; cache: ByteWindowCache; type: string }
-  | { entry: ZipViewEntry; error: string };
+  | { entry: ZipViewEntry; error: string; changed: boolean };
 
 async function previewFor(source: ByteSource, entry: ZipViewEntry): Promise<Preview> {
   try {
@@ -30,7 +30,7 @@ async function previewFor(source: ByteSource, entry: ZipViewEntry): Promise<Prev
     const cache = new ByteWindowCache(memoryRangeReader(bytes), { bytes, size: bytes.length, stamp: "memory" });
     return { entry, cache, type: detected.name };
   } catch (reason) {
-    return { entry, error: reason instanceof Error ? reason.message : String(reason) };
+    return { entry, error: reason instanceof Error ? reason.message : String(reason), changed: reason instanceof FileChangedError };
   }
 }
 
@@ -42,10 +42,15 @@ function dateText(date: Date | null): string {
  *  archive size is not limited. Entries are previewed in memory, one at a
  *  time; nothing is extracted to disk. */
 export function ZipView({ file }: { file: VaultFile }) {
-  const [state, setState] = useState<{ source: ByteSource; listing: ZipListing; encryptedOdf: string | null } | { error: string } | null>(null);
+  const [state, setState] = useState<{ source: ByteSource; listing: ZipListing; encryptedOdf: string | null } | { error: string; changed: boolean } | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingPreview = useRef<object | null>(null);
+  // Stat refreshes update the catalog entry in place: reopen on a new version,
+  // and on Reload after a read saw the file change.
+  const version = `${file.mtime ?? ""}:${file.size ?? ""}`;
+  const [attempt, setAttempt] = useState(0);
+  const reload = <button type="button" className="btn" onClick={() => setAttempt((n) => n + 1)}>Reload</button>;
 
   useEffect(() => {
     let alive = true;
@@ -59,10 +64,10 @@ export function ZipView({ file }: { file: VaultFile }) {
       })
       .then(
         (next) => { if (alive) setState(next); },
-        (reason: unknown) => { if (alive) setState({ error: reason instanceof Error ? reason.message : String(reason) }); }
+        (reason: unknown) => { if (alive) setState({ error: reason instanceof Error ? reason.message : String(reason), changed: reason instanceof FileChangedError }); }
       );
     return () => { alive = false; };
-  }, [file]);
+  }, [file, version, attempt]);
 
   const viewport = useScrollViewport(scrollRef, state);
   const entries = useMemo(() => (state && "listing" in state ? state.listing.entries : []), [state]);
@@ -71,7 +76,7 @@ export function ZipView({ file }: { file: VaultFile }) {
 
   if (!state) return <div className="editor-empty">Reading archive contents…</div>;
   if ("error" in state) {
-    return <div className="file-fallback-error" role="alert">Cannot list this archive: {state.error}</div>;
+    return <div className="file-fallback-error" role="alert">Cannot list this archive: {state.error} {state.changed && reload}</div>;
   }
   const { listing, source } = state;
   const open = (entry: ZipViewEntry) => {
@@ -133,7 +138,7 @@ export function ZipView({ file }: { file: VaultFile }) {
             <button type="button" className="btn" onClick={() => { pendingPreview.current = null; setPreview(null); }}>Close preview</button>
           </div>
           {"error" in preview ? (
-            <div className="file-fallback-error" role="alert">{preview.error}</div>
+            <div className="file-fallback-error" role="alert">{preview.error} {preview.changed && reload}</div>
           ) : "text" in preview ? (
             <pre className="zip-text">{preview.text}</pre>
           ) : (

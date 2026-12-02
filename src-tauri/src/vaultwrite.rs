@@ -115,11 +115,15 @@ fn artifact_path(target: &Path, label: &str) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())?
         .as_millis();
     let id = ARTIFACT_ID.fetch_add(1, Ordering::Relaxed);
-    Ok(target.with_file_name(format!(
-        ".{base}.mesa-{label}-{stamp}-{:x}{:x}.tmp",
-        std::process::id(),
-        id
-    )))
+    let token = format!("{:x}{:x}", std::process::id(), id);
+    Ok(
+        target.with_file_name(crate::vaultscope::write_artifact_name(
+            base,
+            label,
+            &stamp.to_string(),
+            &token,
+        )),
+    )
 }
 
 fn write_staged(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -222,6 +226,23 @@ fn replacement_error(error: io::Error) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs after the last precondition check, before access metadata is copied.
+    static BEFORE_PRESERVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn before_preserve() {
+    #[cfg(test)]
+    BEFORE_PRESERVE.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
 fn write_atomic_with_replace(
     target: &Path,
     data: &[u8],
@@ -251,13 +272,12 @@ fn write_atomic_with_replace(
         }
         #[cfg(unix)]
         if before_commit.is_some() {
-            let mut options = OpenOptions::new();
+            before_preserve();
             use std::os::unix::fs::OpenOptionsExt;
-            let original = options
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(target)
-                .map_err(|e| e.to_string())?;
+            // Non-blocking and regular-only: a FIFO swapped in never blocks
+            // a save that holds the save locks.
+            let original =
+                super::sync_core::open_regular_no_follow(target).map_err(|e| e.to_string())?;
             let staged = OpenOptions::new()
                 .write(true)
                 .custom_flags(libc::O_NOFOLLOW)
@@ -457,13 +477,13 @@ pub async fn vault_write_atomic(
         return Err("verified saves require an expected hash or missing target".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let target = super::vaultscope::require_approved_write_target(&app, &path)?;
+        let (target, _) = super::vaultscope::require_approved_write_target(&app, &path)?;
         with_save_lock(&target, || {
-            let current = super::vaultscope::require_approved_write_target(&app, &path)?;
+            let (current, root) = super::vaultscope::require_approved_write_target(&app, &path)?;
             if current != target {
                 return Err("Vault target moved while waiting to save.".into());
             }
-            crate::vaulttransaction::require_recovered_target(&target)?;
+            crate::vaulttransaction::require_recovered_target(&target, &root)?;
             write_atomic(&target, &data, &expected)
         })
     })

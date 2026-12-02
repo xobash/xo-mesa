@@ -28,7 +28,7 @@ export function RtfView({ rel, file: givenFile, editable = false, onDirtyChange 
   const file = givenFile ?? storeFile;
   const adoptSavedBytes = useAppStore((s) => s.adoptSavedBytes);
   const onSaved = useCallback((bytes: Uint8Array, path: string) => adoptSavedBytes(rel, bytes, path), [adoptSavedBytes, rel]);
-  const editor = useRtfEditor(file ? { path: file.path, mtime: file.mtime } : undefined, onDirtyChange, onSaved);
+  const editor = useRtfEditor(file ? { path: file.path, mtime: file.mtime, size: file.size } : undefined, onDirtyChange, onSaved);
   const { load } = editor;
   const doc = load.state === "ready" ? load.doc : null;
   const readOnly = !editable || !doc || !!doc.readOnlyReason;

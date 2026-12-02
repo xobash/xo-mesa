@@ -249,7 +249,6 @@ missing from this table.
 | `dtolnay/rust-toolchain` | `6bed0761d98439e5a578e2877258200ad565ba87` | stable |
 | `github/codeql-action` | `6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee` | v4.39.0 |
 | `Swatinem/rust-cache` | `6323deb102c322ba6fcbdcafc7e3dddab59af2b6` | v2 |
-| `tauri-apps/tauri-action` | `1deb371b0cd8bd54025b384f1cd735e725c4060f` | v1 |
 
 Windows signing requires protected `WINDOWS_CERTIFICATE_BASE64` and
 `WINDOWS_CERTIFICATE_PASSWORD` secrets and the reviewed
@@ -420,7 +419,11 @@ of the source toolchain trust. Development checkouts are a separate path.
 audit. It rejects every vulnerability and every unreviewed warning, with one
 exception: `RUSTSEC-2026-0620` for `curve25519-dalek` 4.1.3 exactly (through
 `spake2` 0.4.0), admitted only while a proof holds on every run: the
-`rust-toolchain.toml` pin is one exact stable release and no build input or
+`rust-toolchain.toml` pin is one exact stable release; no other
+`rust-toolchain` file, `cargo +<toolchain>` other than the pin, `RUSTUP_TOOLCHAIN`
+other than the pin, `RUSTC`/`RUSTC_WRAPPER`-type variable or Cargo `rustc`
+setting selects another compiler (the one exception is `cargo +nightly… fuzz`
+in the parser fuzz workflow, which ships nothing); and no build input or
 `*RUSTFLAGS` variable sets `cfg(nightly)` or a `curve25519_dalek_backend`, so
 the affected AVX-512 code is not compiled. A failed proof fails the check. Its
 removal path is a stable `spake2` on `curve25519-dalek` 5.1.0 or later. Only the exact
@@ -429,12 +432,14 @@ legacy GTK and `zbus` 5 warning/package/version combinations documented in
 optional dependency, so the check admits such a warning only while
 `cargo tree` (all targets, features and edge kinds) finds no build that uses
 the crate, and fails when that proof fails. They were last reviewed on
-2026-11-22 against `cargo audit --json`, and the vulnerability on 2026-12-01:
+2026-11-28 against `cargo audit --json`, and the vulnerability on 2026-12-01:
 one proven-unaffected vulnerability (`curve25519-dalek`), and six informational
 warnings (unmaintained or unsound): five in Linux-only GTK and D-Bus chains and
 one, `chrono`, locked but never compiled.
-The exception expires after 2026-12-21; the weekly `advisory-review` workflow
-fails seven days earlier. A version or advisory change requires review;
+The exception expires after 2027-01-27; the weekly `advisory-review` workflow
+fails seven days earlier. Tauri 2.13.0 moved its Linux stack to `gtk` 0.19
+and `glib` 0.22, so the two GTK warnings go with that upgrade once Linux
+acceptance is repeated; the D-Bus crates have no `zbus` 6 release yet. A version or advisory change requires review;
 removal needs the supported upstream GTK and D-Bus binding transitions and
 fresh Linux acceptance, not a forced incompatible dependency override.
 

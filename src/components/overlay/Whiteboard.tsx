@@ -23,6 +23,9 @@ function WhiteboardDocument() {
   const active = useRef<{ color: string; points: Array<[number, number]> } | null>(null);
   const paintGeneration = useRef(0);
   const pixelScale = useRef(1);
+  const backgroundImage = useRef<{ src: string; image: HTMLImageElement; ready: boolean } | null>(null);
+  // Bumped when a background picture finishes decoding, to paint it once.
+  const [backgroundLoads, setBackgroundLoads] = useState(0);
   const [color, setColor] = useState("#e0a948");
   const { board, parseError } = useMemo((): { board: BoardDocument; parseError: string } => {
     try { return { board: parseBoardDocument(draft.content), parseError: "" }; }
@@ -52,13 +55,22 @@ function WhiteboardDocument() {
     };
     reset();
     const background = boardRef.current.background;
-    if (!background) { draw(); return; }
-    const image = new Image();
-    image.onload = () => {
-      if (generation !== paintGeneration.current) return;
-      reset(); ctx.drawImage(image, 0, 0); draw();
-    };
-    image.src = background;
+    if (background) {
+      // Decode each picture once; later paints draw it synchronously, so a
+      // stroke never shows a cleared canvas while the picture decodes again.
+      let picture = backgroundImage.current;
+      if (picture?.src !== background) {
+        const entry = { src: background, image: new Image(), ready: false };
+        entry.image.onload = () => {
+          entry.ready = true;
+          if (backgroundImage.current === entry && mounted.current) setBackgroundLoads((n) => n + 1);
+        };
+        entry.image.src = background;
+        backgroundImage.current = picture = entry;
+      }
+      if (picture.ready) ctx.drawImage(picture.image, 0, 0);
+    }
+    draw();
   };
   useEffect(() => {
     const canvas = canvasRef.current!;
@@ -77,7 +89,7 @@ function WhiteboardDocument() {
     const stopRatio = onDevicePixelRatioChange(resize);
     return () => { observer.disconnect(); stopRatio(); ++generationRef.current; };
   }, []);
-  useEffect(() => { paint(); }, [draft.content]);
+  useEffect(() => { paint(); }, [draft.content, backgroundLoads]);
   const at = (e: React.PointerEvent): [number, number] => {
     const r = canvasRef.current!.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top];
   };

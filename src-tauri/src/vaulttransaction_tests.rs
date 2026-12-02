@@ -301,3 +301,18 @@ fn a_failed_completion_marker_restores_rollback_intent_over_its_own_marker() {
     assert!(save_record(&root, &record, Some(&marker)).is_err());
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Recovery handles the opened vault's own record only, so a record above
+/// the vault root never blocks a save; one in the root still does.
+#[test]
+fn only_records_inside_the_vault_block_a_save() {
+    let outer = folder("outer-record");
+    let root = outer.join("vault");
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::write(outer.join(RECORD), b"{}").unwrap();
+    let target = root.join("notes/a.md");
+    assert_eq!(require_recovered_target(&target, &root), Ok(()));
+    fs::write(root.join(RECORD), b"{}").unwrap();
+    assert!(require_recovered_target(&target, &root).is_err());
+    fs::remove_dir_all(outer).unwrap();
+}

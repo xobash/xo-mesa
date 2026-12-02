@@ -394,3 +394,115 @@ fn save_hash_refuses_a_link_and_never_hashes_through_it() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// 250 bytes and 250 characters: within every 255 name limit (APFS counts
+/// characters, ext4 bytes) but too long for the full artifact suffix.
+fn long_name() -> String {
+    format!("{}.md", "n".repeat(247))
+}
+
+fn artifact_names(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with('.'))
+        .collect()
+}
+
+#[test]
+fn a_name_near_the_length_limit_saves_as_new_and_over_existing_bytes() {
+    let dir = test_folder("long-name");
+    let target = dir.join(long_name());
+    assert_eq!(long_name().len(), 250);
+    write_atomic(&target, b"first", &ExpectedCurrent::Missing).unwrap();
+    let first = ExpectedCurrent::Hash {
+        sha256: crate::hex::encode(&Sha256::digest(b"first")),
+        size: 5,
+    };
+    write_atomic(&target, b"second", &first).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"second");
+    assert!(artifact_names(&dir).is_empty(), "no artifact left behind");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_normal_name_keeps_the_full_artifact_name() {
+    let dir = test_folder("normal-name");
+    for label in ["save", "rescue"] {
+        let path = artifact_path(&dir.join("note.md"), label).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let rest = name
+            .strip_prefix(&format!(".note.md.mesa-{label}-"))
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .unwrap();
+        let (stamp, token) = rest.split_once('-').unwrap();
+        assert_eq!(stamp.len(), 13, "{name}");
+        assert!(stamp.bytes().all(|b| b.is_ascii_digit()), "{name}");
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A kept original of a long name uses the shortened artifact form, which
+/// the one artifact grammar parses and recovery maps back to the real file.
+#[cfg(unix)]
+#[test]
+fn the_kept_original_of_a_long_name_stays_recoverable() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root ignores directory permissions
+    }
+    let dir = test_folder("long-rescue");
+    let name = long_name();
+    let target = dir.join(&name);
+    fs::write(&target, b"old").unwrap();
+    let locked = dir.clone();
+    let result = write_atomic_with_replace(
+        &target,
+        b"new",
+        &ExpectedCurrent::Any,
+        || {},
+        |from, to, displaced| {
+            replace_preserving(from, to, displaced)?;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555))
+        },
+    );
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(result, Ok(()));
+    let rescues = artifact_names(&dir);
+    assert_eq!(rescues.len(), 1);
+    let rescue = &rescues[0];
+    assert!(rescue.len() <= 255, "{}", rescue.len());
+    assert!(matches!(
+        crate::vaultscope::parse_write_artifact(rescue),
+        Some(crate::vaultscope::WriteArtifact::Write {
+            label: "rescue",
+            ..
+        })
+    ));
+    assert!(crate::vaultscan::looks_like_write_artifact(rescue));
+    assert_eq!(fs::read(dir.join(rescue)).unwrap(), b"old");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(rescue))
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new()
+                .set_modified(SystemTime::now() - std::time::Duration::from_secs(120)),
+        )
+        .unwrap();
+    // The real file exists, so recovery keeps the original beside it.
+    assert!(crate::vaultops::recover_artifact(&dir, rescue, true).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    assert_eq!(fs::read(dir.join(rescue)).unwrap(), b"old");
+    // With the real file gone, the original comes back as a visible file.
+    fs::remove_file(&target).unwrap();
+    crate::vaultops::recover_artifact(&dir, rescue, true).unwrap();
+    let restored: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(fs::read(&restored[0]).unwrap(), b"old");
+    fs::remove_dir_all(dir).unwrap();
+}

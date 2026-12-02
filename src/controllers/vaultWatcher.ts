@@ -5,9 +5,9 @@ import {
 } from "../lib/activity";
 import { stat } from "@tauri-apps/plugin-fs";
 import { forEachConcurrent } from "../lib/concurrency";
-import { parseEvents } from "../lib/daily";
 import { forkContentCache } from "../lib/documentWorkingSet";
-import { createKnownFolderCheck, relPathsOf } from "../lib/fileIndex";
+import { createKnownFolderCheck, foldedFileFor, relPathsOf } from "../lib/fileIndex";
+import { joinPath, relBase, relDir } from "../lib/vaultPaths";
 import { refreshedNoteMeta, singleNoteMeta } from "../lib/graph";
 import { markMesaPerf } from "../lib/mesaPerf";
 import { invalidatePdfThumb } from "../lib/pdfThumbInvalidation";
@@ -27,7 +27,7 @@ import {
 } from "../lib/vault";
 import type { NoteMeta, VaultFile } from "../types";
 import type { AppState } from "../storeTypes";
-import { CALENDAR_FILE, fileOrder, type ExternalFiles, type VaultPort } from "./vaultExternalFiles";
+import { cleanDiskTextUpdate, fileOrder, type ExternalFiles, type VaultPort } from "./vaultExternalFiles";
 
 /** One event per path, latest kind wins, ordered by its last occurrence. Any
  * rescan request becomes one leading rescan event that later kinds cannot hide. */
@@ -51,7 +51,7 @@ interface WatchBatchDependencies extends VaultPort {
 
 /** The watcher batch pipeline. Callers serialize batches per watcher. */
 export function createWatchBatchHandler({ get, set, textSaves, external, currentGeneration }: WatchBatchDependencies) {
-  const { readWatchedText, refreshMissingExternalFiles, removeExternalFiles, rescanAsEvents, scheduleExternalRefresh, vanishedFromDisk } = external;
+  const { folderEntryNames, readWatchedText, refreshMissingExternalFiles, removeExternalFiles, rescanAsEvents, scheduleExternalRefresh, vanishedFromDisk } = external;
   // React to external file changes (AI agents / other tools editing the vault):
   // flicker the changed node and refresh its metadata so the graph stays live.
   // Handles creates, modifies, and deletes for ALL file types — not just
@@ -107,46 +107,89 @@ export function createWatchBatchHandler({ get, set, textSaves, external, current
         watcherRescanMs += performance.now() - startedAt;
       }
     };
-    // Consecutive deletes commit together, before the next await or path that
-    // reads the catalogue, so later work always sees them applied.
-    const removals = new Set<string>();
+    // Deletes stay pending through the loop (`seen` keeps every path unique)
+    // and commit once: before a rescan, before creates register, and at the
+    // end. An entry replaced or edited meanwhile is kept.
+    const removals = new Map<string, VaultFile>();
+    const keptDirty = (rel: string) => {
+      watcherWarning = true;
+      set({ status: `File deleted outside Mesa; unsaved text was kept for ${rel}.` });
+    };
     const commitRemovals = () => {
-      removeExternalFiles(removals);
+      if (!removals.size) return;
+      const rels = new Set<string>();
+      for (const [rel, file] of removals) {
+        if (get().fileFor(rel) !== file) continue;
+        if (textSaves.isDirty(file.path)) keptDirty(rel);
+        else rels.add(rel);
+      }
       removals.clear();
+      removeExternalFiles(rels);
     };
     // A dirty file deleted outside Mesa stays open so its local text survives.
     const removeUnlessDirty = (rel: string) => {
       const removedFile = get().fileFor(rel);
       if (!removedFile) return;
       if (textSaves.isDirty(removedFile.path)) {
-        watcherWarning = true;
-        set({ status: `File deleted outside Mesa; unsaved text was kept for ${rel}.` });
+        keptDirty(rel);
       } else {
-        removals.add(rel);
+        removals.set(rel, removedFile);
       }
+    };
+    // A document's revision is its cached text plus whether it has unsaved
+    // edits; the returned check says whether either changed since the call.
+    const documentRevisionCheck = (file: VaultFile) => {
+      const text = get().contentCache[file.relPath];
+      const dirty = textSaves.isDirty(file.path);
+      return () => dirty || textSaves.isDirty(file.path) || get().contentCache[file.relPath] !== text;
+    };
+    // Old spelling -> new spelling for entries renamed by case or Unicode form.
+    const renamed = new Map<string, string>();
+    let followFrom: { openTabs: string[]; activePath: string | null; other: string | null } | null = null;
+    const listedAlias = async (rel: string): Promise<{ file: VaultFile; renamed: boolean } | null> => {
+      const listed = foldedFileFor(get().files, rel);
+      if (!listed || relBase(listed.relPath) === relBase(rel)) return null;
+      const dir = relDir(rel);
+      const names = await folderEntryNames(dir ? joinPath(rootRaw, dir) : rootRaw);
+      if (!names) return null;
+      const has = names.has(relBase(rel));
+      const hasListed = names.has(relBase(listed.relPath));
+      if (has === hasListed) return null; // two distinct files, or neither listed
+      return { file: listed, renamed: has };
+    };
+    // Tabs, the active document and the side-by-side file follow a renamed entry.
+    const followRenames = () => {
+      if (!followFrom || !renamed.size || !isCurrent()) return;
+      const s = get();
+      let openTabs = s.openTabs;
+      let activePath = s.activePath;
+      let other = s.docSplit.other;
+      for (const [from, to] of renamed) {
+        if (!s.fileFor(to)) continue;
+        const at = followFrom.openTabs.indexOf(from);
+        if (at >= 0 && !openTabs.includes(to)) openTabs = [...openTabs.slice(0, at), to, ...openTabs.slice(at)];
+        if (followFrom.activePath === from && activePath === null) activePath = to;
+        if (followFrom.other === from && other === null) other = to;
+      }
+      const opened = activePath !== s.activePath && activePath !== null;
+      set({
+        openTabs,
+        activePath,
+        ...(opened ? { content: s.contentCache[activePath!] ?? "" } : {}),
+        ...(other !== s.docSplit.other ? { docSplit: { ...s.docSplit, other } } : {}),
+      });
+      if (opened && s.contentCache[activePath!] === undefined) void get().selectFile(activePath!);
     };
     const flush = () => {
       if (!isCurrent()) return;
       if (!pendingContent.size && !pendingEditable.size && !pendingNotes.size && !filesDirty) return;
-      const next: Partial<AppState> = {};
-      if (pendingContent.size) {
-        // Read at flush time, so creates and deletes that committed during the
-        // loop are already in the base. `seen` means a rel is never both queued
-        // here and removed in the same batch.
-        const cache = forkContentCache(get().contentCache);
-        let changed = false;
-        for (const [rel, text] of pendingContent) {
-          const file = get().fileFor(rel);
-          // The user can start typing after the disk read but before this batch
-          // commits. Never replace that newer local buffer with the queued read.
-          if (file && textSaves.isDirty(file.path)) continue;
-          cache[rel] = text;
-          changed = true;
-          if (get().activePath === rel) next.content = text;
-          if (rel === CALENDAR_FILE) next.calendarEvents = parseEvents(text);
-        }
-        if (changed) next.contentCache = cache;
-      }
+      // Read at flush time, so creates and deletes that committed during the
+      // loop are already in the base. `seen` means a rel is never both queued
+      // here and removed in the same batch. Typing that started after a read
+      // keeps its newer local buffer.
+      const next: Partial<AppState> = pendingContent.size
+        ? cleanDiskTextUpdate(get(), pendingContent, (path) => textSaves.isDirty(path))
+        : {};
       const active = get().activePath;
       if (active && pendingEditable.has(active)) {
         const file = get().fileFor(active);
@@ -184,14 +227,14 @@ export function createWatchBatchHandler({ get, set, textSaves, external, current
           watcherRescanMs += performance.now() - startedAt;
         });
         if (!isCurrent()) return;
-        if (recovered) set({ status: "The vault watcher missed changes; Mesa rescanned the vault." });
+        // A rescan that finds no difference keeps the current notice.
+        if (recovered?.length) set({ status: "The vault watcher missed changes; Mesa rescanned the vault." });
         events = [...events.filter((event) => event.kind !== "rescan"), ...(recovered ?? [])];
       }
       for (const evt of events) {
         for (const p of evt.paths) {
           watcherPaths++;
           if (!isCurrent()) return;
-          if (evt.kind !== "remove") commitRemovals();
           // Cheap form first: a path under the vault root resolves on the
           // root-prefix branch without the list being read at all.
           let rel = normalizeVaultRelPath(p, rootRaw);
@@ -218,12 +261,14 @@ export function createWatchBatchHandler({ get, set, textSaves, external, current
           }
 
           // --- Create or Modify ---
-          const file = get().fileFor(rel);
+          let file = get().fileFor(rel);
           if (!file) {
             // Renames, moves out and recursive folder deletes can arrive as one
             // modify event for the folder path. Never catalogue a folder as a
             // file; drop its known subtree when it is gone from disk.
             const prefix = `${rel}/`;
+            // A folder whose files are all pending removal is no longer known.
+            if (removals.size && isKnownFolder(rel)) commitRemovals();
             if (isKnownFolder(rel)) {
               const gone = await vanishedFromDisk(toVaultFile(rootRaw, rel).path);
               if (!isCurrent()) return;
@@ -236,14 +281,42 @@ export function createWatchBatchHandler({ get, set, textSaves, external, current
               }
               continue;
             }
-            created.set(rel, toVaultFile(rootRaw, rel));
-            continue;
+            // Another spelling (case, Unicode form) of a listed file: the
+            // folder listing says whether the file was renamed to it or the
+            // event names the listed file.
+            const alias = await listedAlias(rel);
+            if (!isCurrent()) return;
+            if (alias?.renamed === false) {
+              if (seen.has(alias.file.relPath)) continue;
+              seen.add(alias.file.relPath);
+              rel = alias.file.relPath;
+              file = alias.file;
+            } else {
+              if (alias) {
+                const from = alias.file.relPath;
+                seen.add(from);
+                if (textSaves.isDirty(alias.file.path)) {
+                  keptDirty(from);
+                  continue;
+                }
+                followFrom ??= { openTabs: get().openTabs, activePath: get().activePath, other: get().docSplit.other };
+                removals.set(from, alias.file);
+                renamed.set(from, rel);
+                // A refresh queued for the old spelling must not bring it back.
+                pendingContent.delete(from);
+                pendingNotes.delete(from);
+                pendingEditable.delete(from);
+              }
+              created.set(rel, toVaultFile(rootRaw, rel));
+              continue;
+            }
           }
 
           // Existing file — refresh content/metadata (sniffed text included)
           if (isOpenableTextFile(file)) {
             watcherReads++;
             const startedAt = performance.now();
+            const changedDuringRead = documentRevisionCheck(file);
             const read = await readWatchedText(file).finally(() => {
               watcherReadMs += performance.now() - startedAt;
             });
@@ -295,6 +368,9 @@ export function createWatchBatchHandler({ get, set, textSaves, external, current
             // cannot: its verified save will detect the changed baseline and
             // keep the local edit retryable instead of overwriting either side.
             if (!textSaves.isDirty(file.path)) {
+              // Mesa saved or edited this document while the read ran: the
+              // read may predate that save, whose own event follows.
+              if (changedDuringRead()) continue;
               cleanChanges.push(rel);
               if (get().contentCache[rel] !== undefined) {
                 historyItems.push({ relPath: rel, content: old, source: "external" });
@@ -325,11 +401,12 @@ export function createWatchBatchHandler({ get, set, textSaves, external, current
             ) {
               watcherReads++;
               const startedAt = performance.now();
+              const changedDuringRead = documentRevisionCheck(file);
               const read = await readWatchedText(file).finally(() => {
                 watcherReadMs += performance.now() - startedAt;
               });
               if (!isCurrent()) return;
-              if (read.tooLarge) continue;
+              if (read.tooLarge || changedDuringRead()) continue;
               if (!read.ok) {
                 watcherWarning = true;
                 set({ status: `External change could not be read; keeping cached content for ${rel}.` });
@@ -404,6 +481,7 @@ export function createWatchBatchHandler({ get, set, textSaves, external, current
             bumpActivityAmount(file.relPath, 1.3, "create", undefined, text.slice(0,160), { added: changedLineStats("",text).added, removed: 0 });
           }
         }
+        followRenames();
       }
     } finally {
       if (isCurrent()) commitRemovals();

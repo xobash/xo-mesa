@@ -100,3 +100,33 @@ it('delivers every queued watcher event when a busy batch is followed by very la
   io.batches = null;
   controller.dispose();
 });
+
+it('commits one watcher batch of interleaved removes and modifies with one catalogue update', async () => {
+  let onChange!: (events: { paths: string[]; kind: string }[]) => void;
+  io.watch.mockImplementation(async (_root: string, callback: typeof onChange) => { onChange = callback; return () => {}; });
+  const state = createStore<AppState>(() => ({ ...useAppStore.getInitialState(), vaultPath: null, files: [], notes: {}, contentCache: {} }));
+  const controller = createVaultController({ get: state.getState, set: state.setState,
+    textSaves: new TextSaveCoordinator<VaultFile>({ delayMs: 500, write: async () => {} }), resetDocuments: vi.fn(),
+    stopResearch: async () => {}, setupActivityBridge: async () => {}, ensureSyncEventBridge: async () => {},
+    stopListening: async () => false, startListening: async () => {} });
+  io.scan = [];
+  await controller.actions.openVault('/v');
+  const removed = Array.from({ length: 50 }, (_, i) => file(`gone-${i}.log`));
+  const modified = Array.from({ length: 50 }, (_, i) => file(`kept-${i}.log`));
+  const all = [...removed, ...modified];
+  state.setState({ files: all, openTabs: ['gone-0.log', 'kept-0.log'], contentCache: Object.fromEntries(all.map(f => [f.relPath, 'same'])),
+    fileFor: rel => state.getState().files.find(f => f.relPath === rel) });
+  io.bytes.mockReset().mockImplementation(async () => new TextEncoder().encode('same').buffer);
+  let commits = 0;
+  const stop = state.subscribe((next, previous) => { if (next.files !== previous.files) commits++; });
+  onChange(removed.map((gone, i) => [{ kind: 'remove', paths: [gone.path] }, { kind: 'modify', paths: [modified[i].path] }]).flat());
+  await vi.waitFor(() => expect(state.getState().files).toHaveLength(50));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const s = state.getState();
+  expect(commits).toBeLessThanOrEqual(2);
+  expect(s.files.map(f => f.relPath)).toEqual(modified.map(f => f.relPath));
+  expect(s.openTabs).toEqual(['kept-0.log']);
+  expect(removed.some(f => s.contentCache[f.relPath] !== undefined)).toBe(false);
+  expect(modified.every(f => s.contentCache[f.relPath] === 'same')).toBe(true);
+  stop(); controller.dispose();
+});

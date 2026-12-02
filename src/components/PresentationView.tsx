@@ -8,7 +8,7 @@ import { encodeXmlPart } from "../lib/pptx/xmlTree";
 import type { VaultFile } from "../types";
 import { EncryptedOfficeGate } from "./EncryptedOfficeGate";
 import { PresentationSlide, SLIDE_THUMB_WIDTH, useMainSlideWidth, type ImageUrl } from "./PresentationSlide";
-import { usePresentationEditor } from "./usePresentationEditor";
+import { PPTX_OPEN_LIMIT, usePresentationEditor } from "./usePresentationEditor";
 import { usePartBlobUrls } from "./usePartBlobUrls";
 
 
@@ -85,7 +85,7 @@ function textEdit(ref: TextBodyRef, text: string) {
  */
 export function PresentationView(props: PresentationViewProps) {
   return (
-    <EncryptedOfficeGate file={props.file}>
+    <EncryptedOfficeGate file={props.file} limit={PPTX_OPEN_LIMIT}>
       <PresentationViewBody {...props} />
     </EncryptedOfficeGate>
   );

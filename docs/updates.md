@@ -71,8 +71,13 @@ A verified package is saved in Mesa's cache folder and installed only:
 
 The last row exists because those installs need an administrator or package
 manager password. Restart releases the single-instance lock before the new
-process starts (`RunEvent::Exit`, or explicitly before the Windows installer),
-so the relaunched Mesa is not mistaken for the old one.
+process starts, so the relaunched Mesa is not mistaken for the old one: on
+macOS and Linux through `RunEvent::Exit`; on Windows from the updater's
+before-exit hook, which runs only after the package is unpacked, just before
+the installer starts and Mesa exits. An install that fails before that point
+keeps the lock, Pi and the activity server, and Mesa keeps running. If Windows
+then refuses to start the installer, Mesa reports the failure without its
+lock until it quits.
 
 If a version fails to download, verify or install, Mesa remembers that one
 version, the kind of failure and when. An automatic check does not download

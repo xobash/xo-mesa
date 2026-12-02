@@ -10,6 +10,7 @@ import { SAVE_WAIT, useSaveLock } from "./useSaveLock";
 
 /** Larger files open as text only; the editor renders every paragraph. */
 const RTF_EDIT_LIMIT_BYTES = 8 * 1024 * 1024;
+const RTF_TOO_LARGE = `This RTF file is larger than ${formatBytes(RTF_EDIT_LIMIT_BYTES)}, so Mesa does not open it in the editor.`;
 const HISTORY_LIMIT = 100;
 const SNAPSHOT_DELAY_MS = 400;
 
@@ -21,6 +22,8 @@ export type RtfLoad =
 export interface RtfEditorFile {
   path: string;
   mtime?: number;
+  /** Catalog size: above the editor limit the file is refused before any read. */
+  size?: number;
 }
 
 /** Load, edit, undo and verified save for one RTF file. */
@@ -41,6 +44,7 @@ export function useRtfEditor(file: RtfEditorFile | undefined, onDirtyChange?: (d
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const path = file?.path;
   const mtime = file?.mtime;
+  const size = file?.size;
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -86,11 +90,15 @@ export function useRtfEditor(file: RtfEditorFile | undefined, onDirtyChange?: (d
       setStatus("");
       markDirty(false);
     }
+    if ((isNew || !baselineRef.current) && size !== undefined && size > RTF_EDIT_LIMIT_BYTES) {
+      setLoad({ state: "failed", message: RTF_TOO_LARGE });
+      return;
+    }
     void readDocumentBytes(path).then((bytes) => {
       if (cancelled || pathRef.current !== path) return;
       if (isNew || !baselineRef.current) {
         if (bytes.length > RTF_EDIT_LIMIT_BYTES) {
-          setLoad({ state: "failed", message: `This RTF file is larger than ${formatBytes(RTF_EDIT_LIMIT_BYTES)}, so Mesa does not open it in the editor.` });
+          setLoad({ state: "failed", message: RTF_TOO_LARGE });
           return;
         }
         adopt(bytes);
@@ -111,7 +119,7 @@ export function useRtfEditor(file: RtfEditorFile | undefined, onDirtyChange?: (d
     return () => {
       cancelled = true;
     };
-  }, [path, mtime, adopt, markDirty]);
+  }, [path, mtime, size, adopt, markDirty]);
 
   /** Record the DOM as the current snapshot; the previous one becomes undoable. */
   const snapshot = useCallback(() => {

@@ -31,8 +31,16 @@ pub(crate) async fn exclusive_access() -> tokio::sync::RwLockWriteGuard<'static,
     ACCESS.write().await
 }
 
-pub fn require_recovered_target(path: &Path) -> Result<(), String> {
+/// Refuse a save while a research record waits in a folder from the
+/// target's own up to and including `root`, the outermost approved vault
+/// that contains it. Recovery only ever handles a vault root's record, so a
+/// record above every vault never blocks a save.
+pub fn require_recovered_target(path: &Path, root: &Path) -> Result<(), String> {
+    let root_depth = root.components().count();
     for parent in path.ancestors().skip(1) {
+        if parent.components().count() < root_depth {
+            break;
+        }
         if parent
             .join(RECORD)
             .try_exists()

@@ -10,7 +10,7 @@ import type { TextSaveCoordinator, TextSaveHold } from "../lib/textSaveCoordinat
 import { moveSniffedText, readNote, renameVaultFile, writeNote } from "../lib/vault";
 import type { VaultFile } from "../types";
 
-import type { VaultPort } from "./vaultExternalFiles";
+import { unreadableReasonsUpdate, type VaultPort } from "./vaultExternalFiles";
 import type { AppState } from "../storeTypes";
 
 interface Dependencies extends VaultPort {
@@ -153,7 +153,9 @@ export function createRenameController({ get, set, getGeneration, textSaves }: D
         const openTabs = get().openTabs.map((t) => (t === relPath ? newRel : t));
         const activePath = get().activePath === relPath ? newRel : get().activePath;
         const docSplit = get().docSplit.other === relPath ? { ...get().docSplit, other: newRel } : get().docSplit;
-        set({ files, notes, contentCache, openTabs, activePath, docSplit, status: `Renaming ${relPath}…` });
+        set({ files, notes, contentCache, openTabs, activePath, docSplit,
+          ...unreadableReasonsUpdate(get().unreadableTextReasons, { move: [[relPath, newRel]] }),
+          status: `Renaming ${relPath}…` });
         const bookmarks = get().settings.bookmarks;
         if (bookmarks.includes(relPath)) {
           get().setSetting("bookmarks", bookmarks.map((b) => (b === relPath ? newRel : b)));

@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { Overlay } from './Overlay';
+import { Overlay, WINS_SAVE_DELAY_MS } from './Overlay';
 import { FloatingWindow } from './overlay/OverlayWindows';
 import { useAppStore } from '../store';
 import { urlForPath } from '../lib/vault';
@@ -111,4 +111,54 @@ it('re-renders only the moved window frame, not any window body, while dragging'
   expect(counts()).toEqual(before);
   act(() => overlayRoot.unmount()); overlayHost.remove();
   useAppStore.setState(initial, true); localStorage.clear();
+});
+it('stores the window layout once after a drag stops, and at once when the page or the overlay goes away', () => {
+  localStorage.setItem('mesa:overlayToured', '1');
+  vi.useFakeTimers();
+  const initial = useAppStore.getState();
+  const overlayHost = document.createElement('div'); document.body.append(overlayHost);
+  const overlayRoot = createRoot(overlayHost);
+  act(() => useAppStore.setState({ overlayOpen: true }));
+  act(() => overlayRoot.render(<Overlay />));
+  act(() => { vi.advanceTimersByTime(WINS_SAVE_DELAY_MS); });
+  const writes = vi.spyOn(Storage.prototype, 'setItem');
+  const layoutWrites = () => writes.mock.calls.filter(([name]) => name === 'mesa:overlayWins');
+  const stored = () => JSON.parse(localStorage.getItem('mesa:overlayWins')!) as Record<string, { x: number }>;
+  const bar = () => [...overlayHost.querySelectorAll<HTMLElement>('.ov-win-bar')].find((b) => b.textContent?.startsWith('Calendar'))!;
+  const left = () => parseFloat(bar().closest<HTMLElement>('.ov-win')!.style.left);
+  try {
+    const before = stored().calendar.x;
+    pointer(bar(), 'pointerdown', { clientX: 200, clientY: 100 });
+    for (let i = 1; i <= 20; i++) pointer(window, 'pointermove', { clientX: 200 + i * 5, clientY: 100 });
+    pointer(window, 'pointerup', { clientX: 300, clientY: 100 });
+    expect(layoutWrites()).toHaveLength(0); // 20 moves, nothing stored yet
+    act(() => { vi.advanceTimersByTime(WINS_SAVE_DELAY_MS); });
+    expect(layoutWrites()).toHaveLength(1);
+    expect(stored().calendar.x).not.toBe(before);
+    expect(stored().calendar.x).toBe(left());
+
+    // Leaving the page inside the quiet time stores the layout at once.
+    pointer(bar(), 'pointerdown', { clientX: 300, clientY: 100 });
+    pointer(window, 'pointermove', { clientX: 340, clientY: 100 });
+    pointer(window, 'pointerup', { clientX: 340, clientY: 100 });
+    act(() => { window.dispatchEvent(new Event('pagehide')); });
+    expect(layoutWrites()).toHaveLength(2);
+    expect(stored().calendar.x).toBe(left());
+    act(() => { vi.advanceTimersByTime(WINS_SAVE_DELAY_MS * 2); });
+    expect(layoutWrites()).toHaveLength(2); // nothing left to store
+
+    // So does closing the overlay component.
+    pointer(bar(), 'pointerdown', { clientX: 340, clientY: 100 });
+    pointer(window, 'pointermove', { clientX: 360, clientY: 100 });
+    pointer(window, 'pointerup', { clientX: 360, clientY: 100 });
+    const last = left();
+    act(() => overlayRoot.unmount());
+    expect(layoutWrites()).toHaveLength(3);
+    expect(stored().calendar.x).toBe(last);
+  } finally {
+    writes.mockRestore();
+    vi.useRealTimers();
+    overlayHost.remove();
+    useAppStore.setState(initial, true); localStorage.clear();
+  }
 });

@@ -1,5 +1,6 @@
 import { RANGE_READ_MAX_BYTES, type RangeRead, type RangeReader } from "./byteSource";
 import { bytesToHex } from "./hex";
+import { cappedRowWindow } from "./scrollWindow";
 
 /** Read-only hex view arithmetic: rows, scroll mapping and a bounded cache of
  *  file windows. No file access happens here. */
@@ -46,18 +47,13 @@ export interface HexWindow {
  *  is capped and scroll position maps linearly onto the row range. */
 export function hexWindow(rowCount: number, scrollTop: number, viewportHeight: number, rowHeight = HEX_ROW_HEIGHT, overscan = 8): HexWindow {
   if (rowCount <= 0 || viewportHeight <= 0) return { start: 0, end: 0, spacerHeight: Math.max(0, rowCount) * rowHeight, top: 0 };
-  const natural = rowCount * rowHeight;
-  const spacerHeight = Math.min(natural, HEX_MAX_SCROLL_PX);
+  const capped = cappedRowWindow(rowCount, scrollTop, viewportHeight, rowHeight, overscan, HEX_MAX_SCROLL_PX);
+  if (capped) return { start: capped.start, end: capped.end, spacerHeight: capped.spacerHeight, top: capped.top };
   const visible = Math.ceil(viewportHeight / rowHeight);
-  const maxScroll = Math.max(1, spacerHeight - viewportHeight);
-  const fraction = Math.min(1, Math.max(0, scrollTop / maxScroll));
-  const firstVisible = natural === spacerHeight
-    ? Math.floor(Math.max(0, scrollTop) / rowHeight)
-    : Math.round(fraction * Math.max(0, rowCount - visible));
+  const firstVisible = Math.floor(Math.max(0, scrollTop) / rowHeight);
   const start = Math.max(0, firstVisible - overscan);
   const end = Math.min(rowCount, firstVisible + visible + overscan);
-  const top = natural === spacerHeight ? start * rowHeight : Math.max(0, scrollTop) - (firstVisible - start) * rowHeight;
-  return { start, end, spacerHeight, top };
+  return { start, end, spacerHeight: rowCount * rowHeight, top: start * rowHeight };
 }
 
 /** One window is one native range read; a multiple of the row size, so no

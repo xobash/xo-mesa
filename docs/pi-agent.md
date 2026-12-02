@@ -188,6 +188,13 @@ bytes. Bytes and their order are preserved exactly, and any
 output read before a terminal resize is recorded ahead of that resize, which is
 what keeps a detached window's replay wrapping lines the way Pi wrote them.
 
+When Pi exits by itself, Mesa sends the last output, then the exit and its
+code, and the session ends, so **Restart Pi** starts a new one. On Windows the
+terminal's output only ends when Mesa closes the pseudoconsole, so a thread
+that waits on the Pi process (no polling) closes it as soon as Pi exits. If the
+terminal closes but Pi keeps running, Mesa waits up to one second, then ends Pi
+and reports the exit without a code.
+
 Mesa checks the cached Pi executable before each launch, resolves it again
 when it is no longer executable, and starts the PTY at the terminal's current columns/rows to avoid a visible resize
 round trip during startup.
@@ -199,8 +206,14 @@ reads the `.cmd` wrappers that npm, yarn, pnpm and Pi's own Windows installer
 write, and starts the Node script they name directly. Pi's installer wrapper
 uses its standalone Node when the installer set one up. Any other wrapper runs
 through `cmd.exe`, which cannot start in a vault opened by its network (UNC)
-path; open such a vault through a mapped drive letter. A `node.exe` beside the
-script is used only when it exists.
+path; open such a vault through a mapped drive letter. `cmd.exe` also acts on
+`% ! ^ "` anywhere in a path, and on `& | < >` in a path that has no space
+(a path with a space is passed in quotes), so Mesa refuses that route, before
+asking for consent, when the temporary folder that holds Mesa's Pi extensions
+or any argument would be misread; set `MESA_PI_BIN` to Pi's Node script
+instead. The vault folder's own name is not on the command line and is never
+a reason to refuse. A `node.exe` beside the script is
+used only when it exists.
 
 Pi's `PATH` starts with Pi's own folder, then the inherited `PATH`, then common
 install folders as fallbacks, so a common folder never shadows the user's tools.
@@ -216,7 +229,9 @@ Mesa launches `pi` directly in the current vault folder and passes the launch
 values through `MESA_*` environment variables. If Mesa cannot start its
 loopback bridge and bundled extensions, it does not start Pi: the activity
 extension is what blocks text writes to binary files, so Pi never runs in Mesa
-without it. `MESA_CONTEXT` is a path-only
+without it. A launch value that contains a NUL character is refused and Pi
+does not start: on Windows a NUL ends one environment entry, so the rest could
+add variables that override Mesa's own. `MESA_CONTEXT` is a path-only
 fallback: Mesa's `mesa-context` extension adds it to the prompt before a turn
 only when the live context bridge does not answer.
 
@@ -426,4 +441,5 @@ native-validated document/panel/research factory that cannot mint main/agent lab
 bundled extension arguments; Pi renderers do not receive those credentials.
 Normal launcher errors list search categories without home/install prefixes;
 troubleshooting exports scrub common local prefixes. Pi itself still has the
-OS permissions approved in the external-process consent dialog.
+OS permissions approved in the external-process consent dialog. If the vault
+is removed from Mesa while that dialog is open, **Allow Pi** does not start Pi.

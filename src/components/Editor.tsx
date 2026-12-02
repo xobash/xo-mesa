@@ -7,6 +7,7 @@ import { openSearchPanel, search } from "@codemirror/search";
 import { tags as t } from "@lezer/highlight";
 import { useAppStore, getStore } from "../store";
 import { MarkdownView } from "./MarkdownView";
+import { TextLoadState } from "./TextLoadState";
 import { TableEditor } from "./TableEditor";
 import { isProseFile, languageFor } from "./editorSyntax";
 import { delimiterForExt, detectDelimiter } from "../lib/delimitedTable";
@@ -410,14 +411,8 @@ export function Editor() {
           />
         )}
         {activePath && activeContentState !== "ready" && activeContentState !== "invalid-encoding" && (
-          <div className="editor-load-state" role="status">
-            <p>{activeContentState === "loading" ? "Loading document…" :
-              activeContentState === "size-limit" ? "This file exceeds the 8 MiB automatic text limit." :
-              "This document could not be read. Its content is unavailable."}</p>
-            {activeContentState !== "loading" && <button className="btn" onClick={() => void loadActiveContent()}>
-              {activeContentState === "size-limit" ? "Load file anyway" : "Retry read"}
-            </button>}
-          </div>
+          <TextLoadState state={activeContentState === "loading" || activeContentState === "size-limit" ? activeContentState : "failed"}
+            onAction={() => void loadActiveContent()} />
         )}
         {prose && mode === "live" && (
           <aside className="editor-live-preview">

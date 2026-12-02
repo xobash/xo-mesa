@@ -40,7 +40,7 @@ import {
 } from "../lib/textSaveCoordinator";
 
 import type { AppState, UnreadableTextReason } from "../storeTypes";
-import { CALENDAR_FILE, createExternalFiles, type VaultPort } from "./vaultExternalFiles";
+import { CALENDAR_FILE, cleanDiskTextUpdate, createExternalFiles, type VaultPort } from "./vaultExternalFiles";
 import { createWatchBatchHandler, mergeWatchEvents } from "./vaultWatcher";
 const SORT_MODES_NEEDING_METADATA = new Set<SortMode>(["modified", "size"]);
 interface Dependencies extends VaultPort {
@@ -77,7 +77,9 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
     get, set, textSaves, external, currentGeneration: () => vaultOpenGeneration,
   });
 
-  async function setupWatcher(root: string) {
+  /** `rescan` queues one catalogue rescan as the first batch, for a watcher
+   * restored after a gap in which its events were lost. */
+  async function setupWatcher(root: string, rescan = false) {
     const setupGeneration = ++watcherSetupGeneration;
     try {
       unwatch?.();
@@ -107,6 +109,14 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
       return;
     }
     unwatch = stop;
+    if (rescan) enqueue([{ kind: "rescan", paths: [root] }]);
+  }
+
+  /** After a failed switch: the current vault's watcher, stopped by the switch
+   * or a superseded one, comes back with one rescan of the events it missed. */
+  async function restoreWatcher(): Promise<void> {
+    const activeRoot = get().vaultPath;
+    if (activeRoot && !unwatch) await setupWatcher(activeRoot, true).catch(() => { });
   }
 
   const actions: Pick<AppState, "openVault"> = {
@@ -152,8 +162,7 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
         });
         // A superseded scan may already have stopped the active watcher.
         // Restore it even when this newer request never reached the scan phase.
-        const activeRoot = get().vaultPath;
-        if (activeRoot && !unwatch) await setupWatcher(activeRoot).catch(() => { });
+        await restoreWatcher();
         return;
       }
       if (!requestIsCurrent()) return;
@@ -170,8 +179,7 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
       } catch {
         if (requestIsCurrent()) {
           set({ loading: false });
-          const activeRoot = get().vaultPath;
-          if (activeRoot && !unwatch) await setupWatcher(activeRoot).catch(() => { });
+          await restoreWatcher();
         }
         return;
       }
@@ -179,8 +187,16 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
       // A torn-out graph window refreshes the vault it already shows from a
       // snapshot: keep those notes and the selection on screen, never blank.
       const shownNotes = options?.keepShown && get().vaultPath === root ? get().notes : null;
-      const openGeneration = ++vaultOpenGeneration;
-      const isCurrentOpen = () => vaultOpenGeneration === openGeneration && requestIsCurrent();
+      // The generation advances only when this open publishes. Until then a
+      // newer request or disposal supersedes it, and the current vault's index,
+      // metadata and document work keep running, so a failed switch leaves
+      // that vault whole. After publication only a newer published vault
+      // (or disposal) ends this open's background work.
+      const startGeneration = vaultOpenGeneration;
+      let openGeneration: number | null = null;
+      const isCurrentOpen = () => openGeneration === null
+        ? requestIsCurrent() && vaultOpenGeneration === startGeneration
+        : vaultOpenGeneration === openGeneration;
       try {
         resetDocuments();
         const activeResearch = get().deepResearch;
@@ -292,14 +308,11 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
         try {
           await textSaves.flushAll();
         } catch {
-          // This open stopped the current vault's watcher and superseded its
-          // index pass: restore the watcher, as every other failed switch does,
-          // and say when indexing did not finish.
+          // This open stopped the current vault's watcher: restore it, as
+          // every other failed switch does.
           if (isCurrentOpen()) {
-            const unfinished = get().indexingTextFiles > 0;
-            set({ loading: false, notesIndexPending: false, ...(unfinished ? { status: "A pending save failed, so the vault switch stopped. Indexing is incomplete until this vault is reopened." } : {}) });
-            const activeRoot = get().vaultPath;
-            if (activeRoot && !unwatch) await setupWatcher(activeRoot).catch(() => { });
+            set({ loading: false });
+            await restoreWatcher();
           }
           return;
         }
@@ -312,9 +325,8 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
             resumeListening = await stopListening();
           } catch (error) {
             if (isCurrentOpen()) {
-              set({ loading: false, notesIndexPending: false, syncStatus: `Could not stop the old vault listener: ${String(error)}` });
-              const activeRoot = get().vaultPath;
-              if (activeRoot && !unwatch) await setupWatcher(activeRoot).catch(() => { });
+              set({ loading: false, syncStatus: `Could not stop the old vault listener: ${String(error)}` });
+              await restoreWatcher();
             }
             return;
           }
@@ -322,6 +334,7 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
         }
 
         const textFileCount = files.filter(isTextualVaultFile).length;
+        openGeneration = ++vaultOpenGeneration;
         set({
           vaultPath: root,
           vaultName: name,
@@ -374,7 +387,7 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
             // A reopened vault shows its stored index at once; verification
             // below then patches only documents whose bytes changed.
             // Shown notes act as the provisional index: verification patches them.
-            let provisional: { notes: Record<string, NoteMeta> } | null = shownNotes ? { notes: shownNotes } : null;
+            let provisional: { notes: Record<string, NoteMeta>; cache?: Record<string, string> } | null = shownNotes ? { notes: shownNotes } : null;
             const indexed = await loadIndexedNotes({
               onCached: (cached) => {
                 if (!isCurrentOpen()) return;
@@ -386,11 +399,11 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
                   set({ contentCache: cache });
                   return;
                 }
-                provisional = { notes: cached.notes };
                 // A note renamed or deleted since the open must not return.
                 const gone = goneSince(files, current.files);
+                provisional = { notes: cached.notes, cache: withoutGone(cache, gone) };
                 set({
-                  contentCache: withoutGone(cache, gone),
+                  contentCache: provisional.cache,
                   notes: withoutGone({ ...cached.notes, ...current.notes }, gone),
                   indexingTextFiles: cached.missing,
                   notesIndexPending: false,
@@ -443,18 +456,24 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
               });
               return;
             }
-            const shown = (provisional as { notes: Record<string, NoteMeta> } | null)?.notes;
+            const stored = provisional as { notes: Record<string, NoteMeta>; cache?: Record<string, string> } | null;
+            const shown = stored?.notes;
             if (shown) {
-              // Patch only re-read documents, unless an edit or watcher refresh
-              // replaced that document after the stored index was shown.
-              const changes: Record<string, string> = {};
+              // Patch only re-read documents, unless an edit, save or watcher
+              // refresh replaced that document after the stored index was shown.
+              // Unsaved text keeps its stored-body baseline, so its verified save
+              // conflicts with the newer disk text instead of replacing it.
+              const changes: [string, string][] = [];
               const changedNotes: Record<string, NoteMeta> = {};
               const gone = goneSince(files, current.files);
               for (const [rel, text] of indexed.changed) {
                 if (gone.has(rel)) continue; // renamed or deleted meanwhile
                 if (rel in shown && current.notes[rel] !== shown[rel]) continue;
                 if (!(rel in shown) && rel in current.notes) continue;
-                changes[rel] = text;
+                if (current.contentCache[rel] !== stored?.cache?.[rel]) continue;
+                const file = current.fileFor(rel);
+                if (file && textSaves.isDirty(file.path)) continue;
+                changes.push([rel, text]);
                 if (indexed.notes[rel]) changedNotes[rel] = indexed.notes[rel];
               }
               const unreadable: Record<string, UnreadableTextReason> = {};
@@ -462,8 +481,8 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
               for (const rel of indexed.offline ?? []) unreadable[rel] = "offline";
               for (const rel of indexed.failed) unreadable[rel] = "failed";
               set({
-                ...(Object.keys(changes).length ? {
-                  contentCache: forkContentCache(current.contentCache, changes),
+                ...(changes.length ? {
+                  ...cleanDiskTextUpdate(current, changes, (path) => textSaves.isDirty(path)),
                   notes: { ...current.notes, ...changedNotes },
                 } : {}),
                 indexingTextFiles: 0,
@@ -514,15 +533,18 @@ export function createVaultController({ get, set, textSaves, resetDocuments, sto
         void ensureSyncEventBridge().catch((error) => set({ syncStatus: `Sync event setup failed: ${String(error)}` }));
       } catch (error) {
         if (!isCurrentOpen()) return;
-        set({ loading: false, notesIndexPending: false, unavailableVault: { root, name: pendingName, reason: String(error) }, status: `Vault open failed: ${String(error)}. Reconnect the drive and retry.` });
-        const previousRoot = get().vaultPath;
-        if (previousRoot) void setupWatcher(previousRoot);
+        set(openGeneration === null
+          ? { loading: false, unavailableVault: { root, name: pendingName, reason: String(error) }, status: `Vault open failed: ${String(error)}. Reconnect the drive and retry.` }
+          // Already published: this vault stays open, and its index never started.
+          : { loading: false, indexingTextFiles: 0, notesIndexPending: false, status: `Vault open failed: ${String(error)}. Reopen the vault to finish indexing.` });
+        await restoreWatcher();
       }
     },
 
   };
   return {
     actions, get generation() { return vaultOpenGeneration; }, registerExternalFile, refreshMissingExternalFiles, resolveActivityPath,
+    removeExternalFiles: external.removeExternalFiles, vanishedFromDisk: external.vanishedFromDisk,
     dispose() { vaultOpenRequest++; vaultOpenGeneration++; watcherSetupGeneration++; external.cancelScheduledRefresh(); unwatch?.(); unwatch = undefined; }
   };
 }

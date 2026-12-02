@@ -40,26 +40,111 @@ export interface XmlDoc {
   readonly utf8: boolean;
 }
 
-function scopeFor(parent: XmlEl | null, attrs: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
-  const inherited = parent?.nsMap ?? new Map<string, string>();
-  let scope: Map<string, string> | null = null;
-  for (const [name, value] of attrs) {
-    if (name !== "xmlns" && !name.startsWith("xmlns:")) continue;
-    scope ??= new Map(inherited);
-    scope.set(name === "xmlns" ? "" : name.slice(6), value);
+const NO_DECLARATIONS: ReadonlyMap<string, string> = new Map();
+
+/**
+ * In-scope namespace bindings. One scope exists per element that declares a
+ * namespace; elements that declare none share their parent's scope. A scope
+ * holds its own declarations and the prefixes its elements use (resolved
+ * while parsing); any other lookup or a full listing walks up the declaring
+ * ancestors, so memory stays linear in the part however often prefixes are
+ * re-declared.
+ */
+class NamespaceScope implements ReadonlyMap<string, string> {
+  private readonly resolved = new Map<string, string | undefined>();
+
+  constructor(
+    readonly own: ReadonlyMap<string, string>,
+    private readonly parent: NamespaceScope | null,
+  ) {}
+
+  /** Record what `prefix` means for an element of this scope. */
+  resolve(prefix: string, bindings: Bindings): void {
+    if (!this.resolved.has(prefix)) this.resolved.set(prefix, bindings.get(prefix)?.at(-1));
   }
-  return scope ?? inherited;
+
+  get(prefix: string): string | undefined {
+    if (this.resolved.has(prefix)) return this.resolved.get(prefix);
+    const own = this.own.get(prefix);
+    if (own !== undefined) return own;
+    for (let at = this.parent; at; at = at.parent) {
+      const uri = at.own.get(prefix);
+      if (uri !== undefined) return uri;
+    }
+    return undefined;
+  }
+
+  has(prefix: string): boolean {
+    return this.get(prefix) !== undefined;
+  }
+
+  get size(): number {
+    return this.snapshot().size;
+  }
+
+  /** Every binding in scope, outermost declaration order first. */
+  private snapshot(): Map<string, string> {
+    const chain: ReadonlyMap<string, string>[] = [this.own];
+    for (let at = this.parent; at; at = at.parent) chain.push(at.own);
+    const out = new Map<string, string>();
+    for (let i = chain.length - 1; i >= 0; i--) for (const [prefix, uri] of chain[i]) out.set(prefix, uri);
+    return out;
+  }
+
+  entries() { return this.snapshot().entries(); }
+  keys() { return this.snapshot().keys(); }
+  values() { return this.snapshot().values(); }
+  [Symbol.iterator]() { return this.snapshot().entries(); }
+  forEach(callback: (value: string, key: string, map: ReadonlyMap<string, string>) => void, thisArg?: unknown): void {
+    for (const [prefix, uri] of this.snapshot()) callback.call(thisArg, uri, prefix, this);
+  }
 }
 
-function openElement(xml: string, open: number, end: number, parent: XmlEl | null): XmlEl {
+/** Prefix -> stack of URIs for the open elements, innermost last. */
+type Bindings = Map<string, string[]>;
+
+function bind(bindings: Bindings, own: ReadonlyMap<string, string>): void {
+  for (const [prefix, uri] of own) {
+    const stack = bindings.get(prefix);
+    if (stack) stack.push(uri);
+    else bindings.set(prefix, [uri]);
+  }
+}
+
+/** Close `el`: drop the bindings of the scope it opened, if it opened one. */
+function unbind(bindings: Bindings, el: XmlEl): void {
+  if (el.parent && el.nsMap === el.parent.nsMap) return;
+  for (const prefix of (el.nsMap as NamespaceScope).own.keys()) bindings.get(prefix)?.pop();
+}
+
+function ownDeclarations(attrs: ReadonlyMap<string, string>): Map<string, string> | null {
+  let own: Map<string, string> | null = null;
+  for (const [name, value] of attrs) {
+    if (name !== "xmlns" && !name.startsWith("xmlns:")) continue;
+    own ??= new Map<string, string>();
+    own.set(name === "xmlns" ? "" : name.slice(6), value);
+  }
+  return own;
+}
+
+function openElement(xml: string, open: number, end: number, parent: XmlEl | null, bindings: Bindings): XmlEl {
   const close = xml[end - 2] === "/" ? end - 2 : end - 1;
   const stop = nameEnd(xml, open + 1, close);
   const name = xml.slice(open + 1, stop);
   if (!name) refuseXml("An XML part has an element without a name.");
   const attrs = readAttributes(xml.slice(stop, close));
-  const nsMap = scopeFor(parent, attrs);
+  const own = ownDeclarations(attrs);
+  const inherited = (parent?.nsMap as NamespaceScope | undefined) ?? null;
+  if (own) bind(bindings, own);
+  const nsMap = own || !inherited ? new NamespaceScope(own ?? NO_DECLARATIONS, inherited) : inherited;
+  const prefix = prefixOf(name);
+  nsMap.resolve(prefix, bindings);
+  for (const key of attrs.keys()) {
+    const colon = key.indexOf(":");
+    if (colon > 0 && !key.startsWith("xmlns:")) nsMap.resolve(key.slice(0, colon), bindings);
+  }
   return {
-    name, localName: localName(name), ns: nsMap.get(prefixOf(name)) ?? "", attrs, nsMap,
+    name, localName: localName(name), ns: nsMap.get(prefix) ?? "", attrs, nsMap,
     start: open, end, innerStart: end, innerEnd: end, children: [], parent, hasMarkupText: false,
   };
 }
@@ -79,6 +164,7 @@ export function parseXmlTree(bytes: Uint8Array): XmlDoc {
   let root: XmlEl | null = null;
   let count = 0;
   let at = 0;
+  const bindings: Bindings = new Map();
   for (let guard = 0; guard <= xml.length; guard++) {
     const open = xml.indexOf("<", at);
     if (open < 0) break;
@@ -94,15 +180,17 @@ export function parseXmlTree(bytes: Uint8Array): XmlDoc {
       if (!top || top.name !== closing) refuseXml("An XML part has mismatched tags.");
       top.innerEnd = open;
       top.end = end;
+      unbind(bindings, top);
       continue;
     }
     if (++count > XML_TREE_LIMITS.maxElements) refuseXml("An XML part has too many elements to open.");
     const parent = stack[stack.length - 1] ?? null;
     if (!parent && root) refuseXml("An XML part has more than one root element.");
-    const el = openElement(xml, open, end, parent);
+    const el = openElement(xml, open, end, parent, bindings);
     if (parent) parent.children.push(el);
     else root = el;
     if (xml[end - 2] !== "/") stack.push(el);
+    else unbind(bindings, el);
   }
   if (stack.length || !root) refuseXml("An XML part is truncated.");
   return { text: xml, root, utf8Bom, utf8: !utf16 };

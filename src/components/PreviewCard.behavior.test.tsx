@@ -11,11 +11,14 @@ interface MockFile {
   name: string;
   ext: string;
   isMarkdown: boolean;
+  size?: number;
 }
 
 const mocks = vi.hoisted(() => ({
   ensureContent: vi.fn<(rel: string) => Promise<string>>(),
   ensurePeek: vi.fn<(rel: string) => Promise<string>>(),
+  readVaultBytes: vi.fn<(path: string, maxBytes: number, requireComplete: boolean) => Promise<Uint8Array>>(),
+  inTauri: false,
   state: {
     files: [] as MockFile[],
     notes: {} as Record<string, { title: string; tags: string[]; relPath: string }>,
@@ -34,14 +37,14 @@ vi.mock("../store", () => ({
     }),
 }));
 
-vi.mock("../lib/vaultByteRead", () => ({ readVaultBytes: vi.fn(async () => new Uint8Array()) }));
+vi.mock("../lib/vaultByteRead", () => ({ readVaultBytes: mocks.readVaultBytes }));
 
 vi.mock("../lib/vault", async () => {
   const kinds = await vi.importActual<typeof import("../lib/vaultFileKinds")>("../lib/vaultFileKinds");
   return {
     fileKind: kinds.fileKind,
     isOpenableTextFile: kinds.isOpenableTextFile,
-    IN_TAURI: false,
+    get IN_TAURI() { return mocks.inTauri; },
     urlForPath: (path: string) => `asset://localhost${path}`,
   };
 });
@@ -77,6 +80,9 @@ beforeEach(() => {
   mocks.ensurePeek.mockReset();
   mocks.ensurePeek.mockResolvedValue("");
   mocks.ensureContent.mockResolvedValue("");
+  mocks.readVaultBytes.mockReset();
+  mocks.readVaultBytes.mockResolvedValue(new Uint8Array());
+  mocks.inTauri = false;
   mocks.state.files = [];
   mocks.state.notes = {};
   mocks.state.contentCache = {};
@@ -184,6 +190,37 @@ describe("text previews", () => {
     act(() => root.render(<PreviewCard target={{ kind: "note", id: "ghost.md" }} x={5} y={6} fixed visible={false} />));
     await act(async () => { await new Promise<void>((r) => requestAnimationFrame(() => r())); });
     expect(card.style.opacity).toBe("0");
+  });
+});
+
+describe("saved HTML previews stay within the automatic read limit", () => {
+  const frameDoc = () => host.querySelector("iframe")?.getAttribute("srcdoc") ?? "";
+
+  it("refuses a 50 MiB page by its known size without reading it", async () => {
+    mocks.state.files = [{ ...mk("Huge.html", "html"), size: 50 * 1024 * 1024 }];
+    await act(async () => root.render(<PreviewCard target={{ kind: "note", id: "Huge.html" }} x={0} y={0} />));
+    await vi.waitFor(() => expect(frameDoc()).toContain("too large"));
+    expect(mocks.ensureContent).not.toHaveBeenCalled();
+    expect(mocks.ensurePeek).not.toHaveBeenCalled();
+    expect(mocks.readVaultBytes).not.toHaveBeenCalled();
+  });
+
+  it("still previews a small page", async () => {
+    mocks.state.files = [{ ...mk("Small.html", "html"), size: 40 }];
+    mocks.ensureContent.mockResolvedValue("<p>small page body</p>");
+    await act(async () => root.render(<PreviewCard target={{ kind: "note", id: "Small.html" }} x={0} y={0} />));
+    await vi.waitFor(() => expect(frameDoc()).toContain("small page body"));
+  });
+
+  it("reads a page of unknown size through the bounded byte read", async () => {
+    mocks.inTauri = true;
+    mocks.state.files = [mk("Unknown.html", "html")];
+    mocks.readVaultBytes.mockImplementation(async (_path, maxBytes) => new Uint8Array(maxBytes).fill(120));
+    await act(async () => root.render(<PreviewCard target={{ kind: "note", id: "Unknown.html" }} x={0} y={0} />));
+    await vi.waitFor(() => expect(frameDoc()).toContain("too large"));
+    expect(mocks.ensureContent).not.toHaveBeenCalled();
+    expect(mocks.readVaultBytes).toHaveBeenCalledTimes(1);
+    expect(mocks.readVaultBytes.mock.calls[0][1]).toBeLessThanOrEqual(8 * 1024 * 1024 + 1);
   });
 });
 

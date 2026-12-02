@@ -298,6 +298,8 @@ where
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => stream.stage(&decoder.push(&buf[..n])),
+                    // A signal interrupted the read; the PTY is still open.
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }

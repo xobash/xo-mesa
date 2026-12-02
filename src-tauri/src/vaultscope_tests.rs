@@ -653,3 +653,68 @@ fn names_only_windows_reserves_stay_visible_on_unix() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Only a damaged record is rebuilt from a fresh dialog grant. A record that
+/// cannot be read right now keeps every other approval and Pi consent.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_record_is_an_error_even_with_a_dialog_grant() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads any file
+    }
+    let dir = std::env::temp_dir().join(format!("mesa-vault-scope-locked-{}", std::process::id()));
+    let path = dir.join(APPROVED_ROOTS_FILE);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let record = br#"{"roots":["/a","/b"],"piProcess":["/a"]}"#;
+    fs::write(&path, record).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = load_for_authorization(&path, true);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(result.is_err());
+    assert_eq!(fs::read(&path).unwrap(), record);
+    // An oversized record is damage, like bad JSON.
+    fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
+    invalidate_approved_roots();
+    assert!(load_for_authorization(&path, false).is_err());
+    assert!(load_for_authorization(&path, true)
+        .unwrap()
+        .roots
+        .is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shortened_artifact_names_fit_cut_at_a_character_and_map_back() {
+    let dir = std::env::temp_dir().join(format!("mesa-short-artifact-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let target = format!("{}.md", "記".repeat(83)); // 252 bytes
+    let name = write_artifact_name(&target, "rescue", "1764547200000", "1a2b3");
+    assert!(name.len() <= 255, "{}", name.len());
+    let Some(WriteArtifact::Write {
+        target: short,
+        label,
+    }) = parse_write_artifact(&name)
+    else {
+        panic!("{name}");
+    };
+    assert_eq!(label, "rescue");
+    assert!(short.len() < target.len() && short.contains('~'));
+    // Without the real file the shortened name is the restore name.
+    assert_eq!(artifact_target_name(&dir, short).unwrap(), short);
+    fs::write(dir.join(&target), b"x").unwrap();
+    fs::write(dir.join(format!("{}other.md", "記".repeat(60))), b"y").unwrap();
+    assert_eq!(artifact_target_name(&dir, short).unwrap(), target);
+    // Names that fit are unchanged; an ordinary `~` name maps to itself.
+    assert_eq!(
+        write_artifact_name("note.md", "save", "1", "a"),
+        ".note.md.mesa-save-1-a.tmp"
+    );
+    assert_eq!(
+        artifact_target_name(&dir, "draft~1.md").unwrap(),
+        "draft~1.md"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -148,3 +148,58 @@ it("keeps undo history inside its memory limit, newest steps first, and never dr
   for (let i = 0; i < 60; i++) { const next = setCell(small, 1, 0, `v${i}`); many = pushTableUndo(many, small, next); small = next; }
   expect(many).toHaveLength(50);
 });
+
+/** Lays out the grid's scroll box as a browser would: a 600 px viewport at `scrollTop`. */
+async function scrollGrid(scrollTop: number) {
+  const el = grid();
+  Object.defineProperty(el, "clientHeight", { configurable: true, value: 600 });
+  Object.defineProperty(el, "scrollTop", { configurable: true, writable: true, value: scrollTop });
+  await act(async () => {
+    el.dispatchEvent(new Event("scroll"));
+    await new Promise<void>((done) => requestAnimationFrame(() => done()));
+  });
+}
+const spacer = () => host.querySelector<HTMLElement>(".table-editor-spacer")!;
+const rowTop = (row: Element) => parseFloat((row as HTMLElement).style.top);
+
+it("reaches the last of two million rows with a spacer under the browser height limit", async () => {
+  mount("v\n" + "1\n".repeat(1_999_999) + "last");
+  const height = parseFloat(spacer().style.height);
+  expect(height).toBeLessThanOrEqual(16_000_000);
+  await scrollGrid(height - (600 - 26));
+  const rows = [...spacer().querySelectorAll('[role="row"]')];
+  expect(rows.length).toBeLessThan(120);
+  expect(cells().some((el) => el.textContent === "last")).toBe(true);
+  // The window stays inside the spacer, so it cannot grow the scroll range.
+  const lastRow = rows[rows.length - 1];
+  expect(rowTop(lastRow) + 26).toBeLessThanOrEqual(height);
+});
+
+it("keeps exact pixel rows and keyboard reveal for an ordinary table", async () => {
+  mount("v\n" + Array.from({ length: 200 }, (_, i) => `r${i}`).join("\n"));
+  // The header line is grid row 0; r0 is row 1.
+  expect(spacer().style.height).toBe(`${201 * 26}px`);
+  await scrollGrid(50 * 26);
+  const first = spacer().querySelector('[role="row"]')!;
+  expect(first.getAttribute("aria-rowindex")).toBe(String(50 - 12 + 2));
+  expect(rowTop(first)).toBe((50 - 12) * 26);
+  act(() => cell("r60").click());
+  for (let i = 0; i < 30; i++) key(grid(), "ArrowDown");
+  // r90 (grid row 91) ends exactly at the bottom of the body viewport.
+  expect(grid().scrollTop).toBe(92 * 26 - (600 - 26));
+});
+
+it("reveals a keyboard-selected row in a capped two-million-row grid", async () => {
+  mount("v\n" + "1\n".repeat(1_999_999) + "last");
+  await scrollGrid(0);
+  act(() => cells()[0].click());
+  for (let i = 0; i < 40; i++) key(grid(), "ArrowDown");
+  await scrollGrid(grid().scrollTop);
+  const selected = host.querySelector('[role="gridcell"][aria-selected="true"]');
+  expect(selected).not.toBeNull();
+  const row = selected!.closest('[role="row"]')!;
+  expect(row.getAttribute("aria-rowindex")).toBe(String(40 + 2));
+  const top = rowTop(row) - grid().scrollTop;
+  expect(top).toBeGreaterThanOrEqual(0);
+  expect(top + 26).toBeLessThanOrEqual(600 - 26);
+});

@@ -152,3 +152,41 @@ fn linux_posix_acl_and_user_xattr_survive_replacement() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// A target swapped for a FIFO just before its metadata is copied is refused
+/// at once; the save never blocks while it holds the save locks.
+#[test]
+fn a_target_swapped_for_a_fifo_before_metadata_copy_fails_promptly() {
+    let dir = std::env::temp_dir().join(format!("mesa-save-fifo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("note.md");
+    fs::write(&target, b"old").unwrap();
+    let fifo = std::ffi::CString::new(target.to_str().unwrap()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker_target = target.clone();
+    std::thread::spawn(move || {
+        let swap = worker_target.clone();
+        BEFORE_PRESERVE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::remove_file(&swap).unwrap();
+                // SAFETY: the path is NUL-terminated and owned for the call.
+                assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            }));
+        });
+        let result = write_atomic(&worker_target, b"new", &ExpectedCurrent::Any);
+        let _ = sender.send(result);
+    });
+    let result = receiver.recv_timeout(std::time::Duration::from_secs(5));
+    if result.is_err() {
+        // Release a reader blocked on the FIFO so the worker can finish.
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&target);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    let result = result.expect("the save must not block on a FIFO");
+    assert!(result.is_err(), "a FIFO is not a regular vault file");
+}

@@ -37,3 +37,23 @@ it("distinguishes unreadable, undecodable and unsupported media", () => {
   expect(mediaErrorMessage("a.mp3", "mp3", 3)).toContain("could not be decoded");
   expect(mediaErrorMessage("a.opus", "opus", 4)).toContain("cannot play OPUS");
 });
+
+it("offers Retry after a media error and mounts a fresh player", () => {
+  root = createRoot(host);
+  act(() => root.render(<VideoPlayer className="media-el" src="asset://x/clip.mp4" name="clip.mp4" ext="mp4" />));
+  const first = host.querySelector("video")!;
+  act(() => { first.dispatchEvent(new Event("error")); });
+  expect(host.querySelector("video")).toBeNull();
+  const retry = [...host.querySelectorAll("button")].find((b) => b.textContent === "Retry");
+  expect(retry).toBeDefined();
+  act(() => retry!.click());
+  const again = host.querySelector("video");
+  expect(again).not.toBeNull();
+  expect(again).not.toBe(first);
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+
+  act(() => root.render(<AudioPlayer src="asset://x/song.mp3" name="song.mp3" ext="mp3" />));
+  act(() => { host.querySelector("audio")!.dispatchEvent(new Event("error")); });
+  act(() => [...host.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click());
+  expect(host.querySelector("audio")).not.toBeNull();
+});

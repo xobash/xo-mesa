@@ -3,17 +3,24 @@ import { markMesaPerf } from "../lib/mesaPerf";
 import { getStore } from "../store";
 import { confirmAction } from "../lib/confirmAction";
 import { DocumentChangedOnDiskError } from "../lib/documentBytesSave";
-import { useOfficeByteSource } from "./officeByteSource";
+import { useOfficeByteSource, type OfficeOpenLimit } from "./officeByteSource";
 import { duplicateRelPath } from "../lib/fsnames";
 import { pdfBytesEqual } from "../lib/pdfBytes";
 import { writeVaultBinaryFile } from "../lib/vault";
 import { loadDeck, overlayView, type Deck, type PartView } from "../lib/pptx/pptxDeck";
 import { buildPresentationSave, openPresentation, type OpenedPresentation } from "../lib/pptx/pptxSession";
 import type { PartChanges } from "../lib/pptx/pptxStructure";
+import { OOXML_PACKAGE_LIMITS } from "../lib/ooxml/zipContainer";
+import { formatBytes } from "../lib/formatBytes";
 import type { VaultFile } from "../types";
 import { SAVE_WAIT, useSaveLock } from "./useSaveLock";
 
 const HISTORY_LIMIT = 50;
+/** The package limit `openPresentation` enforces, applied before the first read. */
+export const PPTX_OPEN_LIMIT: OfficeOpenLimit = {
+  maxBytes: OOXML_PACKAGE_LIMITS.maxPackageBytes,
+  notice: `the package is larger than ${formatBytes(OOXML_PACKAGE_LIMITS.maxPackageBytes)}.`,
+};
 
 export type PresentationLoad =
   | { state: "loading" }

@@ -9,6 +9,7 @@ interface MockFile {
   name: string;
   ext: string;
   isMarkdown: boolean;
+  size?: number;
 }
 
 const mocks = vi.hoisted(() => ({
@@ -130,5 +131,66 @@ describe("CodeView load failure and freshness", () => {
       root.render(<CodeView rel="a.js" />);
     });
     expect(host.querySelector(".code-pre code")?.textContent).toBe("new");
+  });
+});
+
+describe("CodeView automatic read limit", () => {
+  it("does not read a 9 MiB file until the user loads it anyway", async () => {
+    mocks.state.files = [{ relPath: "big.log", path: "/vault/big.log", name: "big.log", ext: "log", isMarkdown: false, size: 9 * 1024 * 1024 }];
+    mocks.ensureContent.mockResolvedValue("first line\nsecond line");
+    await act(async () => {
+      root.render(<CodeView rel="big.log" />);
+      await Promise.resolve();
+    });
+    expect(mocks.ensureContent).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("This file exceeds the 8 MiB automatic text limit.");
+    const load = [...host.querySelectorAll("button")].find((b) => b.textContent === "Load file anyway");
+    expect(load).toBeDefined();
+    await act(async () => {
+      load!.click();
+      await Promise.resolve();
+    });
+    expect(mocks.ensureContent).toHaveBeenCalledWith("big.log");
+    expect(host.textContent).toContain("second line");
+  });
+});
+
+describe("CodeView beyond the browser height limit", () => {
+  async function scrollTo(scrollTop: number) {
+    const el = host.querySelector<HTMLElement>(".code-virtual-scroll")!;
+    Object.defineProperty(el, "clientHeight", { configurable: true, value: 600 });
+    Object.defineProperty(el, "scrollTop", { configurable: true, writable: true, value: scrollTop });
+    await act(async () => { el.dispatchEvent(new Event("scroll")); });
+  }
+  const spacerHeight = () => parseFloat(host.querySelector<HTMLElement>(".code-virtual-spacer")!.style.height);
+
+  it("reaches the last of two million lines with a capped spacer", async () => {
+    await mount("huge.log", "log", "x\n".repeat(1_999_999) + "the end");
+    const height = spacerHeight();
+    expect(height).toBeLessThanOrEqual(16_000_000);
+    await scrollTo(height - 600);
+    const rows = [...host.querySelectorAll<HTMLElement>(".code-line-row")];
+    expect(rows.length).toBeLessThan(80);
+    const last = rows[rows.length - 1];
+    expect(last.textContent).toContain("2000000");
+    expect(last.textContent).toContain("the end");
+    expect(parseFloat(last.style.top) + 20).toBeLessThanOrEqual(height);
+  });
+
+  it("reaches the last record of a two-million-row CSV", async () => {
+    await mount("huge.csv", "csv", "name\n" + "x\n".repeat(1_999_998) + "final");
+    const height = spacerHeight();
+    expect(height).toBeLessThanOrEqual(16_000_000);
+    await scrollTo(height - 600);
+    const rows = [...host.querySelectorAll("tbody tr")];
+    expect(rows[rows.length - 1].textContent).toContain("final");
+  });
+
+  it("keeps exact pixel rows below the cap", async () => {
+    await mount("mid.log", "log", "y\n".repeat(9_999) + "z");
+    expect(spacerHeight()).toBe(10_000 * 20);
+    await scrollTo(5_000 * 20);
+    const first = host.querySelector<HTMLElement>(".code-line-row")!;
+    expect(first.style.top).toBe(`${(5_000 - 12) * 20}px`);
   });
 });

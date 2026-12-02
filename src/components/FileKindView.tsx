@@ -40,8 +40,10 @@ export function FileKindView({ rel, file, editable = false, onDirtyChange }: Fil
       ? <ImageMediaView key={rel} file={file} onDirtyChange={onDirtyChange} />
       : <VaultImage className="doc-media" src={src} alt={file.name} />;
   }
-  if (kind === "video") return <VideoPlayer key={src} className="media-el" src={src} name={file.name} ext={file.ext} />;
-  if (kind === "audio") return <AudioPlayer key={src} src={src} name={file.name} ext={file.ext} />;
+  // The modification time is in the key, so a file that finished writing reloads.
+  const mediaKey = `${src}\0${file.mtime ?? ""}`;
+  if (kind === "video") return <VideoPlayer key={mediaKey} className="media-el" src={src} name={file.name} ext={file.ext} />;
+  if (kind === "audio") return <AudioPlayer key={mediaKey} src={src} name={file.name} ext={file.ext} />;
   if (kind === "pdf") {
     return (
       <Suspense fallback={<div className="editor-empty">Loading PDF editor…</div>}>

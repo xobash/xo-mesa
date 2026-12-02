@@ -36,11 +36,18 @@ import type { AppState } from "../storeTypes";
 interface Dependencies extends VaultPort {
   refreshMissingExternalFiles: (root: string, isCurrent?: () => boolean) => Promise<void>;
   getGeneration: () => number;
+  /** True only when the path is definitely absent from disk. */
+  vanishedFromDisk: (path: string) => Promise<boolean>;
+  removeExternalFiles: (rels: ReadonlySet<string>) => void;
 }
-export function createPersistenceController({ get, set, getGeneration, refreshMissingExternalFiles }: Dependencies) {
+export function createPersistenceController({ get, set, getGeneration, refreshMissingExternalFiles, vanishedFromDisk, removeExternalFiles }: Dependencies) {
   const { reportingFailure, recordTextSaveIssue, clearTextSaveIssues, setTextSaveIssueBusy } = createSaveIssueHelpers({ get, set });
 
   const restores = new WeakMap<VaultFile, symbol>();
+  // Keys whose next write re-creates a target deleted outside Mesa. The write
+  // requires the target to be missing, so it never replaces a file that
+  // appeared meanwhile; the flag is consumed by that one write.
+  const recreate = new Set<string>();
 
   // Unsaved editor text belongs to a filesystem path, not to whichever tab is
   // active when a shared timer fires. The coordinator keeps one dirty record
@@ -63,7 +70,8 @@ export function createPersistenceController({ get, set, getGeneration, refreshMi
       const historyRoot = get().vaultPath ?? "";
       const restore = restores.get(target);
       const source = restore ? "restore" : "autosave";
-      await writeNote(file, pending, expectedContent);
+      const createOnly = recreate.delete(key);
+      await writeNote(file, pending, createOnly ? null : expectedContent);
       if (restores.get(target) === restore) restores.delete(target);
       if (pending !== expectedContent) {
         // History failures must not invalidate a verified save or queue a duplicate.
@@ -115,6 +123,43 @@ export function createPersistenceController({ get, set, getGeneration, refreshMi
     }
   };
 
+  /**
+   * The file of a failed save is gone from disk, so there is no disk copy:
+   * after confirmation, forget the unsaved text and the entry. Takes over
+   * `saveHold` (released on cancel or failure).
+   */
+  async function discardGoneText(file: VaultFile, saveHold: TextSaveHold<VaultFile>, root: string | null, generation: number): Promise<void> {
+    const current = () => get().vaultPath === root && getGeneration() === generation;
+    try {
+      const confirmed = current() && await confirmAction(
+        `"${file.relPath}" was deleted or renamed outside Mesa, so there is no disk copy.\n\n` +
+        "Discard Mesa's unsaved text for it? This cannot be undone.",
+        { okLabel: "Discard unsaved text", cancelLabel: "Keep my changes" }
+      );
+      if (!current()) { saveHold.release(); return; }
+      if (!confirmed) {
+        saveHold.release();
+        setTextSaveIssueBusy(file.path, null);
+        set({ status: `Kept local changes for ${file.relPath}.` });
+        return;
+      }
+      if (!(await vanishedFromDisk(file.path)) || !current()) {
+        throw new Error(`${file.relPath} appeared again while it was being discarded.`);
+      }
+    } catch (error) {
+      saveHold.release();
+      if (!current()) return;
+      recordTextSaveIssue(file.path, file.relPath, `Use disk copy failed: ${String(error)}`);
+      set({ status: `Use disk copy failed for ${file.relPath}: ${String(error)}` });
+      return;
+    }
+    saveHold.discard();
+    restores.delete(file);
+    clearTextSaveIssues([file.path]);
+    removeExternalFiles(new Set([file.relPath]));
+    set({ status: `Discarded unsaved text for ${file.relPath}; it is no longer in the vault.` });
+  }
+
   const actions: Pick<AppState, 'pendingTextSaves' | 'flushSave' | 'retryTextSaveIssue' | 'useDiskTextForSaveIssue' | 'listActiveTextRevisions' | 'restoreTextRevision' | 'purgeTextRevision' | 'restoreRecoveryEntry'> = {
     pendingTextSaves: () => textSaves.pendingSnapshots(),
     flushSave: () => {
@@ -133,7 +178,23 @@ export function createPersistenceController({ get, set, getGeneration, refreshMi
         return;
       }
       setTextSaveIssueBusy(key, "retry");
+      const root = get().vaultPath;
+      const generation = getGeneration();
       try {
+        // A save against a file deleted or renamed outside Mesa can never
+        // match its baseline; re-creating it is a separate, confirmed choice.
+        if (await vanishedFromDisk(key)) {
+          const confirmed = get().vaultPath === root && getGeneration() === generation && await confirmAction(
+            `"${issue.relPath}" was deleted or renamed outside Mesa.\n\n` +
+            "Create it again with your unsaved text? Mesa will not replace a file that has appeared there since.",
+            { okLabel: "Create again", cancelLabel: "Cancel" }
+          );
+          if (!confirmed || get().vaultPath !== root || getGeneration() !== generation) {
+            if (get().vaultPath === root && getGeneration() === generation) set({ status: `Kept local changes for ${issue.relPath}.` });
+            return;
+          }
+          recreate.add(key);
+        }
         await textSaves.flush(key);
         if (!textSaves.isDirty(key)) {
           clearTextSaveIssues([key]);
@@ -142,6 +203,7 @@ export function createPersistenceController({ get, set, getGeneration, refreshMi
       } catch {
         // The coordinator records the current failure and keeps the path dirty.
       } finally {
+        recreate.delete(key);
         setTextSaveIssueBusy(key, null);
       }
     },
@@ -160,6 +222,11 @@ export function createPersistenceController({ get, set, getGeneration, refreshMi
         const file = get().files.find((candidate) => candidate.path === key);
         if (!file || !isOpenableTextFile(file)) {
           throw new Error(`The text file is no longer available: ${issue.relPath}`);
+        }
+        if (await vanishedFromDisk(file.path)) {
+          await discardGoneText(file, saveHold, root, generation);
+          saveHold = undefined;
+          return;
         }
         // Strict reads preserve errors; conflict resolution needs actual disk bytes.
         const diskText = IN_TAURI

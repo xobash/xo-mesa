@@ -19,7 +19,7 @@ use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -537,8 +537,11 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServerCert {
 /// Build a reqwest client that pins `expected` (or records the observed
 /// fingerprint into `observed` when `expected` is None). One client is reused
 /// for a whole sync: it pools connections, so hundreds of transfers ride a
-/// handful of TLS handshakes instead of one each. Timeouts are set so a dead
-/// or stalled peer surfaces as an error instead of an infinite silent hang.
+/// handful of TLS handshakes instead of one each. The client itself sets no
+/// read timeout: reqwest starts that timer when a request is sent and does
+/// not reset it until the reply begins, which would cap every upload and
+/// every wait for a peer that is still working. Each request carries a total
+/// timeout instead, and transfers add `TRANSFER_STALL_TIMEOUT`.
 fn build_pinned_client(
     expected: Option<String>,
     observed: Arc<Mutex<Option<String>>>,
@@ -562,17 +565,127 @@ fn build_pinned_client(
         // Peers are direct LAN addresses; a system proxy must not see sync traffic.
         .no_proxy()
         .connect_timeout(Duration::from_secs(10))
-        // Time allowed between received chunks — catches a stalled transfer
-        // without capping the total duration of a large one.
-        .read_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())
+}
+
+/// Longest a file transfer may make no progress: no reply to a download
+/// request, no chunk received, or no chunk taken for sending. Catches a
+/// stalled peer without capping a large transfer. Once a whole upload has
+/// been handed over, the peer still verifies and commits it before it
+/// replies; that wait is bounded by the request's size-scaled total timeout.
+const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const TRANSFER_STALLED: &str = "Timed out reaching that device.";
+
+/// How far an upload has got: when the connection last took bytes, and how
+/// many it has taken.
+#[derive(Clone)]
+struct UploadProgress(Arc<Mutex<(Instant, u64)>>);
+
+impl UploadProgress {
+    fn start() -> Self {
+        Self(Arc::new(Mutex::new((Instant::now(), 0))))
+    }
+
+    fn mark(&self, bytes: u64) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = (Instant::now(), state.1.saturating_add(bytes));
+    }
+
+    /// Time since the connection last took bytes, and the bytes taken so far.
+    fn state(&self) -> (Duration, u64) {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.0.elapsed(), state.1)
+    }
+}
+
+/// What the upload watchdog does next.
+#[derive(Debug, PartialEq)]
+enum StallCheck {
+    /// No bytes moved for the whole limit.
+    Stalled,
+    /// Look again after this long: the earliest moment that could be a stall.
+    Wait(Duration),
+    /// All `total` bytes were taken; only the total timeout applies now.
+    BodySent,
+}
+
+fn stall_check(idle: Duration, sent: u64, total: u64, limit: Duration) -> StallCheck {
+    if sent >= total {
+        StallCheck::BodySent
+    } else if idle >= limit {
+        StallCheck::Stalled
+    } else {
+        StallCheck::Wait(limit - idle)
+    }
+}
+
+/// Resolves once an upload of `total` bytes has moved nothing for `limit`
+/// while its body is still being sent. The request's total timeout ends the
+/// transfer, and with it this wait, in every case.
+async fn upload_stalled(progress: &UploadProgress, total: u64, limit: Duration) {
+    loop {
+        let (idle, sent) = progress.state();
+        match stall_check(idle, sent, total, limit) {
+            StallCheck::Stalled => return,
+            StallCheck::Wait(wait) => tokio::time::sleep(wait).await,
+            StallCheck::BodySent => return std::future::pending().await,
+        }
+    }
+}
+
+/// A file body that marks `progress` each time the connection takes a chunk.
+fn upload_body(file: std::fs::File, progress: &UploadProgress) -> reqwest::Body {
+    let progress = progress.clone();
+    reqwest::Body::wrap_stream(ReaderStream::new(tokio::fs::File::from_std(file)).inspect(
+        move |chunk| {
+            if let Ok(bytes) = chunk {
+                progress.mark(bytes.len() as u64);
+            }
+        },
+    ))
+}
+
+/// Send an upload of `total` bytes, failing once its body makes no progress
+/// for `stall`.
+async fn send_upload(
+    request: reqwest::RequestBuilder,
+    progress: &UploadProgress,
+    total: u64,
+    stall: Duration,
+) -> Result<reqwest::Response, String> {
+    tokio::select! {
+        _ = wait_for_cancel() => Err(cancelled_error()),
+        _ = upload_stalled(progress, total, stall) => Err(TRANSFER_STALLED.to_string()),
+        result = request.send() => result.map_err(friendly_err),
+    }
 }
 
 /// Total per-request timeout, scaled by expected size so huge files on slow
 /// links aren't killed while tiny manifests still fail fast.
 fn transfer_timeout(size: u64) -> Duration {
     Duration::from_secs(60 + size / (256 * 1024)) // 60s + 1s per 256 KiB
+}
+
+/// Upper bound for one journal delivery, which includes the peer applying
+/// every operation before it replies.
+const JOURNAL_DELIVERY_MAX: Duration = Duration::from_secs(30 * 60);
+/// Headroom per delivered operation: the peer hashes and moves a file for each.
+const JOURNAL_DELIVERY_PER_OPERATION: Duration = Duration::from_millis(50);
+
+/// Total timeout for delivering a journal of `body_bytes` holding
+/// `operations`: the upload, the peer's apply, capped.
+fn journal_delivery_timeout(body_bytes: usize, operations: usize) -> Duration {
+    let operations = u32::try_from(operations).unwrap_or(u32::MAX);
+    transfer_timeout(body_bytes as u64)
+        .saturating_add(JOURNAL_DELIVERY_PER_OPERATION.saturating_mul(operations))
+        .min(JOURNAL_DELIVERY_MAX)
 }
 
 /// Turn a reqwest error into a short, human-readable sync failure message.
@@ -846,10 +959,11 @@ async fn deliver_journal_with(
     sender_fingerprint: &str,
 ) -> Result<sync_core::SyncJournal, String> {
     let body = sync_core::journal_wire_bytes(journal).map_err(|error| error.to_string())?;
+    let timeout = journal_delivery_timeout(body.len(), journal.operations.len());
     let url = format!("{}/sync/journal", base.trim_end_matches('/'));
     let response = tokio::select! {
         _ = wait_for_cancel() => return Err(cancelled_error()),
-        result = client.put(&url).bearer_auth(token).header("x-mesa-fingerprint", sender_fingerprint).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).timeout(Duration::from_secs(30)).send() => result.map_err(friendly_err)?,
+        result = client.put(&url).bearer_auth(token).header("x-mesa-fingerprint", sender_fingerprint).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).timeout(timeout).send() => result.map_err(friendly_err)?,
     };
     if !response.status().is_success() {
         return Err(format!(
@@ -1122,7 +1236,9 @@ async fn receive_response(
         loop {
             let next = tokio::select! {
                 _ = wait_for_cancel() => return Err(cancelled_error()),
-                result = response.chunk() => result.map_err(|e| e.to_string())?,
+                result = tokio::time::timeout(TRANSFER_STALL_TIMEOUT, response.chunk()) => result
+                    .map_err(|_| TRANSFER_STALLED.to_string())?
+                    .map_err(|e| e.to_string())?,
             };
             let Some(bytes) = next else { break };
             if bytes.len() as u64 > size.saturating_sub(received) {
@@ -1201,14 +1317,17 @@ async fn run_job_once(
     let url = format!("{}/sync/file", base.trim_end_matches('/'));
     match job.op {
         Op::Pull | Op::PullReplace | Op::Conflict => {
-            let res = client
+            let request = client
                 .get(&url)
                 .query(&[("rel", job.rel.as_str())])
                 .bearer_auth(token)
-                .timeout(transfer_timeout(job.size))
-                .send()
-                .await
-                .map_err(friendly_err)?;
+                .timeout(transfer_timeout(job.size));
+            let res = tokio::select! {
+                _ = wait_for_cancel() => return Err(cancelled_error()),
+                result = tokio::time::timeout(TRANSFER_STALL_TIMEOUT, request.send()) => result
+                    .map_err(|_| TRANSFER_STALLED.to_string())?
+                    .map_err(friendly_err)?,
+            };
             if !res.status().is_success() {
                 return Err(format!("device responded {}", res.status().as_u16()));
             }
@@ -1282,21 +1401,19 @@ async fn run_job_once(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("read failed: {e}"))?;
+            let progress = UploadProgress::start();
             let mut request = client
                 .put(&url)
                 .query(&[("rel", job.rel.as_str()), ("hash", hash.as_str())])
                 .bearer_auth(token)
                 .timeout(transfer_timeout(n))
                 .header(reqwest::header::CONTENT_LENGTH, n)
-                .body(reqwest::Body::from(tokio::fs::File::from_std(file)));
+                .body(upload_body(file, &progress));
             if job.op == Op::PushReplace {
                 let (size, hash) = job.prior.as_ref().ok_or("missing edit base")?;
                 request = request.header(reqwest::header::IF_MATCH, format!("\"{size}:{hash}\""));
             }
-            let res = tokio::select! {
-                _ = wait_for_cancel() => return Err(cancelled_error()),
-                result = request.send() => result.map_err(friendly_err)?,
-            };
+            let res = send_upload(request, &progress, n, TRANSFER_STALL_TIMEOUT).await?;
             if !res.status().is_success() {
                 return Err(format!("device responded {}", res.status().as_u16()));
             }
@@ -1465,12 +1582,16 @@ async fn run_sync(
         ControlFlow::Break(report) => return Ok(report),
     };
 
-    // 2. Local manifest — fresh streaming hashes off the async runtime.
+    // 2. Local manifest — fresh streaming hashes off the async runtime. The
+    //    served-change count is read first, so a server write during the scan
+    //    also forces the rescan.
+    let served_mark = served_vault_changes();
     let local = match scan_local_manifest(&app, &root, started).await? {
         ControlFlow::Continue(local) => local,
         ControlFlow::Break(report) => return Ok(report),
     };
-    let (local, remote, mut failed) = exchange_journals(&app, &root, &base, &peer, local).await?;
+    let (local, remote, mut failed) =
+        exchange_journals(&app, &root, &base, &peer, (local, served_mark)).await?;
 
     // 3. Diff.
     let peer_base = load_peer_base(root.clone(), peer.fingerprint.clone()).await?;
@@ -1713,28 +1834,59 @@ async fn scan_local_manifest(
     Ok(ControlFlow::Continue(local))
 }
 
+/// True when applying the peer's journal ran any operation, whatever its
+/// result.
+fn peer_operations_ran(outcomes: &[sync_core::JournalOperationOutcome]) -> bool {
+    !outcomes.is_empty()
+}
+
+/// Counts steps of this device's own sync server that may have changed vault
+/// files: a peer journal that ran an operation, a committed received file.
+static SERVED_VAULT_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_served_vault_change() {
+    SERVED_VAULT_CHANGES.fetch_add(1, Ordering::AcqRel);
+}
+
+fn served_vault_changes() -> u64 {
+    SERVED_VAULT_CHANGES.load(Ordering::Acquire)
+}
+
+/// True when the vault may differ from the scan taken when the served-change
+/// count was `mark`: the peer's journal ran an operation here, or this
+/// device's server changed files since (`now`). Only then is a second full
+/// scan (a hash of every file) needed.
+fn rescan_needed(outcomes: &[sync_core::JournalOperationOutcome], mark: u64, now: u64) -> bool {
+    peer_operations_ran(outcomes) || now != mark
+}
+
 /// Record local deletes/renames, deliver them, apply the peer's operations and
-/// rescan. Returns the fresh local and remote manifests and per-operation
+/// rescan when the vault may have changed since the first scan. Returns the fresh local and remote manifests and per-operation
 /// failures.
 async fn exchange_journals(
     app: &tauri::AppHandle,
     root: &Path,
     base: &str,
     peer: &PeerSession,
-    local: Vec<ManifestEntry>,
+    (local, served_mark): (Vec<ManifestEntry>, u64),
 ) -> Result<(Vec<ManifestEntry>, Vec<ManifestEntry>, Vec<SyncFailureItem>), String> {
     let mut failed: Vec<SyncFailureItem> = Vec::new();
     // Record externally-made deletes/renames before applying the peer's intent.
     // The snapshot means a crash after an OS delete is reconstructed on the
     // next sync instead of silently resurrecting the file.
-    let local_journal = run_blocking({
+    let (local_journal, local) = run_blocking({
         let root = root.to_path_buf();
         move || {
             sync_core::reconcile_complete_journal(&root, &local, &[])
+                .map(|reconciled| (reconciled, local))
                 .map_err(|error| error.to_string())
         }
     })
     .await?;
+    if let Some(warning) = &local_journal.warning {
+        emit_log(app, "warn", warning.clone());
+    }
+    let local_journal = local_journal.journal;
     // Deliver local intent before calculating the ordinary file transfer plan.
     // The receiver applies a delete/rename and we then re-fetch its
     // manifest, so an initiator cannot pull the old path back in the same run.
@@ -1763,6 +1915,7 @@ async fn exchange_journals(
         }
     })
     .await?;
+    let vault_may_differ = rescan_needed(&outcomes, served_mark, served_vault_changes());
     for outcome in outcomes {
         let op = outcome.operation;
         match outcome.result {
@@ -1799,6 +1952,13 @@ async fn exchange_journals(
             }),
         }
     }
+    if !vault_may_differ {
+        // The peer had no delete, rename or restore for this device and this
+        // device's server changed no file since the scan: the manifest from
+        // the first scan and the journal reconciled against it still stand.
+        // Transfers check each file's bytes again when they run.
+        return Ok((local, remote, failed));
+    }
     // Remote operations changed the local filesystem. Rebuild from the
     // fresh bytes before the ordinary file diff.
     let scan_root = root.to_path_buf();
@@ -1813,7 +1973,7 @@ async fn exchange_journals(
     }
     let root_for_journal = root.to_path_buf();
     let local_for_journal = local.clone();
-    run_blocking(move || {
+    let reconciled = run_blocking(move || {
         sync_core::reconcile_complete_journal(
             &root_for_journal,
             &local_for_journal,
@@ -1822,6 +1982,9 @@ async fn exchange_journals(
         .map_err(|error| error.to_string())
     })
     .await?;
+    if let Some(warning) = reconciled.warning {
+        emit_log(app, "warn", warning);
+    }
     Ok((local, remote, failed))
 }
 

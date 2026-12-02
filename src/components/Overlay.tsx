@@ -20,6 +20,8 @@ import { Scratchpad, Gallery } from "./overlay/OverlayBodies";
 const OVERLAY_TOURED_KEY = "mesa:overlayToured";
 const OVERLAY_FADE_MS = 240;
 const WINS_KEY = "mesa:overlayWins";
+/** Quiet time after the last layout change before it is stored. */
+export const WINS_SAVE_DELAY_MS = 250;
 
 type WinId =
   | "calendar"
@@ -182,9 +184,27 @@ export function Overlay() {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const restoreFocus = useRef<HTMLElement | null>(null);
 
+  // A drag or resize changes `wins` on every pointer move. The layout is
+  // stored once the movement stops, and at once when the overlay or the page
+  // goes away, not once per move.
+  const unsavedWins = useRef<Wins | null>(null);
+  const saveWins = useCallback(() => {
+    if (!unsavedWins.current) return;
+    lsSet(WINS_KEY, JSON.stringify(unsavedWins.current));
+    unsavedWins.current = null;
+  }, []);
   useEffect(() => {
-    lsSet(WINS_KEY, JSON.stringify(wins));
-  }, [wins]);
+    unsavedWins.current = wins;
+    const timer = setTimeout(saveWins, WINS_SAVE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [wins, saveWins]);
+  useEffect(() => {
+    window.addEventListener("pagehide", saveWins);
+    return () => {
+      window.removeEventListener("pagehide", saveWins);
+      saveWins();
+    };
+  }, [saveWins]);
   useEffect(() => {
     if (open) setRenderOverlay(true);
   }, [open]);

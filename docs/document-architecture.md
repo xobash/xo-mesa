@@ -63,7 +63,8 @@ new window, and show the active file in the sidebar.
   the central directory (`lib/zipView.ts`, sharing the `zipCodec` end-record
   and directory parsers with import). Listing reads only the last 64 KiB (end
   record) and at most 16 MiB of central directory, so archive size is not
-  limited. At most 10,000 rows are listed; ZIP64 is refused. Traversal,
+  limited. At most 10,000 rows are listed; ZIP64 (sentinel fields or a ZIP64
+  locator) and an end record whose two entry counts disagree are refused. Traversal,
   absolute, drive-letter and symbolic-link names are listed with a warning and
   never extracted. Selecting an entry decodes only that entry, in memory:
   declared size ≤ 1 MiB, compressed size at most slightly above it, stored or
@@ -100,6 +101,17 @@ the image. A load or decode failure replaces the broken-image icon with a
 message and Retry image action. Opening another image clears that failure;
 retry creates a fresh image element. Mesa does not rewrite damaged images.
 `MediaView.test.tsx` covers load failure, retry and document-switch isolation.
+A video or audio error (for example a file still being written) shows the
+reason with Retry, which mounts a fresh player; the player is also keyed by
+the file's modification time, so a finished write reloads it
+(`MediaPlayer.test.tsx`, `MediaView.test.tsx`).
+
+Watcher stat refreshes update a file's catalog entry in place. The main-pane
+viewer follows that entry's modification time and size
+(`MediaView.refresh.test.tsx`), so players, office editors and the details
+view see a replaced file. The archive and book views reopen when either
+changes, and a read that saw the file change offers Reload
+(`EpubZipView.test.tsx`).
 
 ## Text files
 
@@ -132,12 +144,24 @@ newline are kept: untouched lines keep their break (`lib/lineEndings.ts`) and
   on a very large table fewer, because the steps together may hold at most
   about 128 MiB, and the last change can always be undone).
   `lib/delimitedTable.ts` indexes rows in one pass and keeps each untouched
-  row's exact source text and break; an edited row is re-serialized with RFC
+  row's exact source text and break; a leading byte-order mark is not part of
+  the first cell and is written back unchanged; an edited row is re-serialized with RFC
   4180 quoting, new rows take the dominant break, and the final-newline shape
   is kept. Rows are windowed. Above 8 Mi characters the table is view-only
   (a cell commit measured 24 ms at 8 MiB, 150 ms at 32 MiB); Raw still edits.
+- Windowed rows (`DataGrid`, the large code view, Bytes) share one capped
+  scroll spacer (`lib/scrollWindow.ts`). Browsers clamp element height (about
+  33.5 million px in WebKit and Chromium), so above 16,000,000 px of grid
+  rows or code lines (about 615,000 rows or 800,000 lines), and above
+  4,000,000 px in Bytes, the spacer stays at that height and the scroll
+  position maps proportionally onto the rows: every row stays reachable, and
+  keyboard moves in the grid still scroll the selected row into view. Below
+  that height rows sit at exact pixels (`TableEditor.test.tsx`,
+  `CodeView.test.tsx`, `hexView.test.ts`).
 - `CodeView` remains the read-only view for the idle side of a split and the
-  browser popout; very large files use its windowed row view.
+  browser popout; very large files use its windowed row view. A file above the
+  8 MiB automatic read limit shows the same "Load file anyway" notice as the
+  main editor and is read only after that choice (`CodeView.test.tsx`).
 
 ## RTF editing
 
@@ -160,7 +184,8 @@ The save precondition is the opened bytes.
 
 Read-only with a stated reason: tables, section/page/column breaks, `\bin`
 in the body, raw 8-bit text, `\'xx` escapes under a code page other than
-1252 or a font charset other than 0/1, unbalanced groups, files over 8 MiB.
+1252 or a font charset other than 0/1, unbalanced groups, groups nested more
+than 4,096 deep (deeper content is not shown), files over 8 MiB.
 Editing happens only in the main pane, where the store's unsaved-edit guard
 (`setBinaryDirty`) protects navigation, close and vault actions. A file that
 changes on disk while edited keeps the edits and blocks Save; Discard

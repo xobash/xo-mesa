@@ -6,7 +6,8 @@ import { TextSaveCoordinator } from '../lib/textSaveCoordinator';
 import type { VaultFile } from '../types';
 import { createVaultController } from './vault';
 import { mergeWatchEvents } from './vaultWatcher';
-const io = vi.hoisted(() => ({ watch: vi.fn(), valid: vi.fn(async () => true), read: vi.fn(), scan: vi.fn(async () => []), exists: vi.fn(async (_path: string) => true) }));
+const io = vi.hoisted(() => ({ watch: vi.fn(), valid: vi.fn(async () => true), read: vi.fn(), scan: vi.fn(async () => []), exists: vi.fn(async (_path: string) => true),
+  readDir: vi.fn(async (_dir: string): Promise<{ name: string; isFile: boolean; isDirectory: boolean }[]> => { throw new Error('not listed'); }) }));
 vi.mock('../lib/vault', async original => ({ ...await original<object>(), authorizeVaultRoot: async () => { }, assertVaultRootAvailable: async () => { }, scanVault: io.scan, recoverWriteArtifacts: async () => ({ restored: [], removed: [] }), watchVault: io.watch, readNoteResult: io.read, isValidUtf8Text: io.valid, readNote: async () => (await io.read()).text }));
 vi.mock('../lib/vaultIndex', async original => ({ ...await original<object>(), loadIndexedNotes: async () => ({ notes: {}, cache: {}, read: 0, reused: 0, skipped: [], failed: [] }) }));
 it('releases a watcher that finishes registration after controller disposal', async () => {
@@ -51,7 +52,7 @@ it('stops the old vault listener before publishing a new vault and resumes it on
 });
 
 vi.mock('../lib/textRevisionHistory', async original => ({ ...await original<object>(), recordTextRevisionAsync: async () => true }));
-vi.mock('@tauri-apps/plugin-fs', async original => ({ ...await original<object>(), stat: async () => ({ size: 1, mtime: null }), exists: io.exists }));
+vi.mock('@tauri-apps/plugin-fs', async original => ({ ...await original<object>(), stat: async () => ({ size: 1, mtime: null }), exists: io.exists, readDir: io.readDir }));
 function watcherFixture() {
   let onChange!: (events: { paths: string[]; kind: string }[]) => void;
   io.watch.mockImplementation(async (_root: string, callback: typeof onChange) => { onChange = callback; return () => {}; });
@@ -330,5 +331,66 @@ it('gives externally created notes reference metadata so a rename does not inspe
   f.change([{ kind: 'create', paths: ['/v/new.md'] }]);
   await vi.waitFor(() => expect(f.state.getState().notes['new.md']).toBeDefined());
   expect(f.state.getState().notes['new.md'].rawReferences).toEqual([]);
+  f.controller.dispose();
+});
+
+it('treats an outside case-only rename on a case-insensitive volume as a rename of the listed entry', async () => {
+  const f = watcherFixture(); await f.controller.actions.openVault('/v');
+  f.state.setState({ files: [file('Foo.md'), file('kept.md')], openTabs: ['kept.md', 'Foo.md'], activePath: 'Foo.md', content: 'hello', activeContentState: 'ready',
+    contentCache: { 'Foo.md': 'hello', 'kept.md': 'k' },
+    notes: { 'Foo.md': { relPath: 'Foo.md', title: 'Foo', rawLinks: [], tags: [], aliases: [] } },
+    fileFor: rel => f.state.getState().files.find(entry => entry.relPath === rel) });
+  // Both spellings read the same file; only the folder listing shows the new name.
+  io.read.mockReset().mockResolvedValue({ ok: true, text: 'hello' });
+  io.readDir.mockImplementation(async (dir: string) => dir === '/v' ? [{ name: 'foo.md', isFile: true, isDirectory: false }, { name: 'kept.md', isFile: true, isDirectory: false }] : []);
+  f.change([{ kind: 'modify', paths: ['/v/Foo.md', '/v/foo.md'] }]);
+  await vi.waitFor(() => expect(f.state.getState().files.map(entry => entry.relPath)).toEqual(['foo.md', 'kept.md']));
+  const state = f.state.getState();
+  expect(state.openTabs).toEqual(['kept.md', 'foo.md']);
+  expect(state).toMatchObject({ activePath: 'foo.md', content: 'hello' });
+  expect(state.contentCache['foo.md']).toBe('hello');
+  expect('Foo.md' in state.notes || state.contentCache['Foo.md'] !== undefined).toBe(false);
+  f.controller.dispose();
+});
+
+it('keeps two names that differ only by case when the folder lists both', async () => {
+  const f = watcherFixture(); await f.controller.actions.openVault('/v');
+  f.state.setState({ files: [file('Foo.md')], contentCache: { 'Foo.md': 'upper' }, fileFor: rel => f.state.getState().files.find(entry => entry.relPath === rel) });
+  io.read.mockReset().mockResolvedValue({ ok: true, text: 'lower' });
+  io.readDir.mockImplementation(async () => [{ name: 'Foo.md', isFile: true, isDirectory: false }, { name: 'foo.md', isFile: true, isDirectory: false }]);
+  f.change([{ kind: 'create', paths: ['/v/foo.md'] }]);
+  await vi.waitFor(() => expect(f.state.getState().files.map(entry => entry.relPath)).toEqual(['foo.md', 'Foo.md']));
+  f.controller.dispose();
+});
+
+it('drops a watcher read that started before Mesa finished saving newer text', async () => {
+  const f = watcherFixture(); await f.controller.actions.openVault('/v');
+  const a = file('a.md');
+  f.state.setState({ files: [a], activePath: 'a.md', content: 'v2', activeContentState: 'ready', contentCache: { 'a.md': 'v2' },
+    notes: { 'a.md': { relPath: 'a.md', title: 'a', rawLinks: [], tags: [], aliases: [] } },
+    fileFor: rel => f.state.getState().files.find(entry => entry.relPath === rel) });
+  f.textSaves.markDirty(a.path, a, 'v2', 'v1');
+  let finishRead!: (value: { ok: boolean; text: string }) => void;
+  io.read.mockReset().mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+  // An event for an earlier write starts reading while v2 is still unsaved.
+  f.change([{ kind: 'modify', paths: ['/v/a.md'] }]);
+  await vi.waitFor(() => expect(finishRead).toBeTypeOf('function'));
+  await f.textSaves.flushAll();
+  expect(f.textSaves.isDirty(a.path)).toBe(false);
+  finishRead({ ok: true, text: 'v1' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(f.state.getState().content).toBe('v2');
+  expect(f.state.getState().contentCache['a.md']).toBe('v2');
+  f.controller.dispose();
+});
+
+it('forgets unreadable-text reasons and recounts them when such files are deleted outside Mesa', async () => {
+  const f = watcherFixture(); await f.controller.actions.openVault('/v');
+  f.state.setState({ files: [file('big.md'), file('bad.md'), file('other.md')],
+    unreadableTextReasons: { 'big.md': 'skipped', 'bad.md': 'failed', 'other.md': 'skipped' }, unindexedTextFiles: 3, skippedTextFiles: 2, failedTextFiles: 1,
+    fileFor: rel => f.state.getState().files.find(entry => entry.relPath === rel) });
+  f.change([{ kind: 'remove', paths: ['/v/big.md', '/v/bad.md'] }]);
+  await vi.waitFor(() => expect(f.state.getState().files.map(entry => entry.relPath)).toEqual(['other.md']));
+  expect(f.state.getState()).toMatchObject({ unreadableTextReasons: { 'other.md': 'skipped' }, unindexedTextFiles: 1, skippedTextFiles: 1, failedTextFiles: 0 });
   f.controller.dispose();
 });

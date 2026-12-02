@@ -163,3 +163,42 @@ describe("RTF model", () => {
     expect(() => buildRtfEdit(doc, [])).toThrow(/read-only/);
   });
 });
+
+describe("RTF hostile nesting", () => {
+  const timed = (source: string, reps: number) => {
+    const start = performance.now();
+    for (let i = 0; i < reps; i++) parseRtfDocument(source);
+    return performance.now() - start;
+  };
+
+  // Equal total input per side (8 small runs, 1 large run), interleaved, best
+  // of five: linear parsing gives about 1, quadratic parsing about 8.
+  it("reads text inside deeply nested field groups in linear time", () => {
+    const nested = (n: number) => `{\\rtf1{\\field${"{".repeat(n)}${"a".repeat(n)}${"}".repeat(n)}}}`;
+    const small = nested(500), large = nested(4_000);
+    const atom = parseRtfDocument(large).units.find((unit) => unit.kind === "atom");
+    expect(atom).toMatchObject({ kind: "atom", text: "a".repeat(4_000) });
+    const reps = Math.ceil(20 / Math.max(timed(large, 1), 0.1));
+    let smallBest = Infinity, largeBest = Infinity;
+    for (let round = 0; round < 5; round++) {
+      smallBest = Math.min(smallBest, timed(small, 8 * reps));
+      largeBest = Math.min(largeBest, timed(large, reps));
+    }
+    expect(largeBest / smallBest).toBeLessThan(4);
+  }, 30000);
+
+  it("makes a document nested past the group limit read-only and keeps reading after it", () => {
+    const depth = 100_000;
+    const doc = parseRtfDocument(`{\\rtf1 x${"{".repeat(depth)}hidden${"}".repeat(depth)}y}`);
+    expect(doc.readOnlyReason).toContain("nested");
+    const text = doc.units.flatMap((unit) => unit.kind === "char" ? [unit.ch] : []).join("");
+    expect(text.startsWith("x")).toBe(true);
+    expect(text.endsWith("y")).toBe(true);
+    expect(doc.endInsert).toBe(doc.source.length - 1);
+  });
+
+  it("opens groups nested up to the limit normally", () => {
+    const doc = parseRtfDocument(`{\\rtf1 ${"{".repeat(1_000)}a${"}".repeat(1_000)}}`);
+    expect(doc.readOnlyReason).toBeNull();
+  });
+});

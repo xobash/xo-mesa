@@ -68,8 +68,9 @@ export interface ZipEnd {
 export const ZIP_END_SEARCH_BYTES = 0xffff + 22;
 
 /** Finds the end record in `tail` (the last bytes of an archive, at most
- *  `ZIP_END_SEARCH_BYTES` needed). ZIP64 is refused: ordinary headers cannot
- *  bound its sizes. */
+ *  `ZIP_END_SEARCH_BYTES` needed). ZIP64 (sentinel fields or a locator) is
+ *  refused: ordinary headers cannot bound its sizes. The two entry counts
+ *  must agree, because decoders differ on which one they read. */
 export function findZipEnd(tail: Uint8Array): ZipEnd {
   const minimumEocd = 22;
   const first = Math.max(0, tail.length - ZIP_END_SEARCH_BYTES);
@@ -78,10 +79,12 @@ export function findZipEnd(tail: Uint8Array): ZipEnd {
     if (u32(tail, at) === 0x06054b50) { eocd = at; break; }
   }
   if (eocd < 0) throw new Error("ZIP archive has no supported central directory.");
+  if (eocd >= 20 && u32(tail, eocd - 20) === 0x07064b50) throw new Error("ZIP64 archives are not supported.");
   const end = { eocd, entries: u16(tail, eocd + 10), directoryBytes: u32(tail, eocd + 12), directoryOffset: u32(tail, eocd + 16) };
   if (end.entries === 0xffff || end.directoryBytes === 0xffffffff || end.directoryOffset === 0xffffffff) {
     throw new Error("ZIP64 archives are not supported.");
   }
+  if (u16(tail, eocd + 8) !== u16(tail, eocd + 10)) throw new Error("ZIP central directory declares two different entry counts.");
   return end;
 }
 
@@ -132,10 +135,13 @@ export function zipDirectoryRange(end: ZipEnd, eocdOffset: number): { start: num
   return { start: end.directoryOffset, end: directoryEnd };
 }
 
-/** Parses the end record and up to `maxEntries` records of an in-memory archive. */
+/** Parses the end record and up to `maxEntries` records of an in-memory
+ *  archive. The directory must end exactly at the end record, so no decoder
+ *  can find records the preflight did not see. */
 export function readZipDirectory(data: Uint8Array, maxEntries: number): ZipDirectory {
   const end = findZipEnd(data);
   const range = zipDirectoryRange(end, end.eocd);
+  if (range.end !== end.eocd) throw new Error("ZIP central directory does not end at its end record.");
   const records = parseZipCentralDirectory(data.subarray(range.start, range.end), end.entries, maxEntries, true);
   return { declaredEntries: end.entries, records };
 }
@@ -193,8 +199,27 @@ export function inspectZipForImport(data: Uint8Array): ZipImportEntry[] {
   return result;
 }
 
-/** Decode off the renderer's synchronous call stack; fflate uses workers. */
-export function unzipForImport(data: Uint8Array, signal?: AbortSignal): Promise<Record<string, Uint8Array>> {
+/** Planned-entry key: a decoder record must match name and both sizes. */
+function planKey(name: string, compressedBytes: number, expandedBytes: number): string {
+  return `${compressedBytes}:${expandedBytes}:${name}`;
+}
+
+/** Decode off the renderer's synchronous call stack; fflate uses workers.
+ *  Only records in `planned` (from `inspectZipForImport`) with matching sizes
+ *  are decoded, each at most as often as it was planned. */
+export function unzipForImport(data: Uint8Array, planned: readonly ZipImportEntry[], signal?: AbortSignal): Promise<Record<string, Uint8Array>> {
+  const remaining = new Map<string, number>();
+  for (const entry of planned) {
+    const key = planKey(entry.name, entry.compressedBytes, entry.expandedBytes);
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  }
+  const filter = (file: { name: string; size: number; originalSize: number }): boolean => {
+    const key = planKey(file.name, file.size, file.originalSize);
+    const left = remaining.get(key) ?? 0;
+    if (left < 1) return false;
+    remaining.set(key, left - 1);
+    return true;
+  };
   return new Promise((resolve, reject) => {
     let settled = false;
     // eslint-disable-next-line prefer-const -- abort is registered before the worker exists and calls this later-assigned handle
@@ -211,6 +236,6 @@ export function unzipForImport(data: Uint8Array, signal?: AbortSignal): Promise<
     };
     if (signal?.aborted) { abort(); return; }
     signal?.addEventListener("abort", abort, { once: true });
-    terminate = unzip(data, (error, entries) => finish(() => error ? reject(error) : resolve(entries)));
+    terminate = unzip(data, { filter }, (error, entries) => finish(() => error ? reject(error) : resolve(entries)));
   });
 }

@@ -2,7 +2,8 @@ import { VaultImage } from "./VaultImage";
 import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useAppStore } from "../store";
 import { MarkdownView } from "./MarkdownView";
-import { fileKind, isOpenableTextFile, urlForPath } from "../lib/vault";
+import { fileKind, IN_TAURI, isOpenableTextFile, urlForPath } from "../lib/vault";
+import { readVaultBytes } from "../lib/vaultByteRead";
 import { readSavedStylesheet } from "../lib/vaultStylesheet";
 import { rtfToText } from "../lib/rtf";
 import { statusLine } from "../lib/faces";
@@ -49,6 +50,8 @@ interface ListItem {
 }
 
 const MAX_ITEMS = 14;
+/** Saved-HTML hover limit, in characters and in bytes on disk: a larger page is
+ *  refused before any read (a UTF-8 file never has more characters than bytes). */
 const HTML_PREVIEW_MAX_CHARS = 4 * 1024 * 1024;
 const HTML_PREVIEW_TOO_LARGE =
   "<!doctype html><p>Preview unavailable: this saved page is too large.</p>";
@@ -96,6 +99,7 @@ function PreviewCardImpl({
   const [loadedContent, setLoadedContent] = useState<{
     rel: string;
     text: string;
+    tooLarge?: boolean;
   } | null>(null);
   const [shown, setShown] = useState(false);
 
@@ -118,6 +122,8 @@ function PreviewCardImpl({
   const isRtf = noteFile?.ext === "rtf";
   const isTextual = noteFile ? isOpenableTextFile(noteFile) : true;
   const isHtml = noteFile ? fileKind(noteFile.ext) === "html" : false;
+  const knownSize = noteFile?.size;
+  const htmlPath = isHtml ? noteFile?.path : undefined;
 
   // For live activity cards, throttle the content shown so a fast typer (or an
   // agent streaming edits) doesn't re-render the markdown on every keystroke —
@@ -154,22 +160,31 @@ function PreviewCardImpl({
     let alive = true;
     setLoadedContent(null);
     // Ordinary note/RTF/code cards only render a short excerpt, so they retain
-    // the byte-capped peek path. Saved HTML is different: its markup, closing
-    // tags, styles, and body can live beyond 16 KiB, and srcDoc must never be
-    // built from a truncated document. `ensureContent` shares the store cache
-    // and deduplicates any in-flight full read.
-    const load = isHtml ? ensureContent(noteId) : ensurePeek(noteId);
+    // the byte-capped peek path. Saved HTML is different: srcDoc must never be
+    // built from a truncated document, so the whole page is read, but only
+    // within HTML_PREVIEW_MAX_CHARS bytes: a known larger size is refused
+    // unread, and an unknown size reads through the bounded byte read.
+    let load: Promise<{ text: string; tooLarge?: boolean }>;
+    if (htmlPath && knownSize !== undefined && knownSize > HTML_PREVIEW_MAX_CHARS) {
+      load = Promise.resolve({ text: "", tooLarge: true });
+    } else if (htmlPath && knownSize === undefined && IN_TAURI) {
+      load = readVaultBytes(htmlPath, HTML_PREVIEW_MAX_CHARS + 1, false).then((bytes) =>
+        bytes.length > HTML_PREVIEW_MAX_CHARS ? { text: "", tooLarge: true } : { text: new TextDecoder().decode(bytes) });
+    } else {
+      load = (htmlPath ? ensureContent(noteId) : ensurePeek(noteId)).then((text) => ({ text }));
+    }
     // A failed read leaves the card without an excerpt; it must not reject unhandled.
     load.then(
-      (text) => {
-        if (alive) setLoadedContent({ rel: noteId, text });
+      (result) => {
+        if (alive) setLoadedContent({ rel: noteId, ...result });
       },
       () => undefined
     );
     return () => {
       alive = false;
     };
-  }, [noteId, isTextual, isHtml, ensureContent, ensurePeek]);
+  }, [noteId, isTextual, htmlPath, knownSize, ensureContent, ensurePeek]);
+  const htmlTooLarge = loadedContent?.rel === noteId && loadedContent.tooLarge === true;
 
   useEffect(() => {
     if (!noteFile || fileKind(noteFile.ext) !== "html") {
@@ -178,7 +193,7 @@ function PreviewCardImpl({
     }
     let alive = true;
     const rel = noteFile.relPath;
-    if (rawContent.length > HTML_PREVIEW_MAX_CHARS) {
+    if (htmlTooLarge || rawContent.length > HTML_PREVIEW_MAX_CHARS) {
       setHtmlPreview({ rel, html: HTML_PREVIEW_TOO_LARGE });
       return;
     }
@@ -204,7 +219,7 @@ function PreviewCardImpl({
     return () => {
       alive = false;
     };
-  }, [noteFile, rawContent, vaultRoot]);
+  }, [noteFile, rawContent, vaultRoot, htmlTooLarge]);
 
   // Folder contents: the immediate children (sub-folders first, then files).
   const folderItems = useMemo<ListItem[]>(() => {

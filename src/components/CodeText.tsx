@@ -8,7 +8,10 @@ import {
   shouldWindowCode,
   visibleCodeLineRange,
 } from "../lib/codeWindow";
+import { cappedRowWindow, ROW_SPACER_LIMIT_PX } from "../lib/scrollWindow";
 import { useScrollViewport } from "./useScrollViewport";
+
+const CODE_OVERSCAN = 12;
 
 const TYPE_CLASS: Record<string, string> = {
   plain: "",
@@ -53,11 +56,12 @@ export function CodeText({ text, ext: extRaw }: { text: string; ext: string }) {
   const viewport = useScrollViewport(scrollRef, large ? text : null);
 
   if (large) {
-    const range = visibleCodeLineRange(
-      lineIndex.lineCount,
-      viewport.scrollTop,
-      viewport.height
-    );
+    // Above the browser element-height limit the spacer is capped and scroll
+    // maps proportionally onto the lines; below it lines sit at exact pixels.
+    const capped = cappedRowWindow(lineCount, viewport.scrollTop, viewport.height, CODE_ROW_HEIGHT, CODE_OVERSCAN, ROW_SPACER_LIMIT_PX);
+    const range = capped ?? visibleCodeLineRange(lineCount, viewport.scrollTop, viewport.height, CODE_ROW_HEIGHT, CODE_OVERSCAN);
+    const spacerHeight = capped ? capped.spacerHeight : lineCount * CODE_ROW_HEIGHT;
+    const topOf = (line: number) => capped ? capped.top + (line - capped.start) * CODE_ROW_HEIGHT : line * CODE_ROW_HEIGHT;
     const lang = langForExt(ext);
     const visibleLines: Array<{ index: number; value: string }> = [];
     for (let i = range.start; i < range.end; i++) {
@@ -80,10 +84,10 @@ export function CodeText({ text, ext: extRaw }: { text: string; ext: string }) {
         </div>
         {isTable ? (
           <div className="code-table-wrap code-virtual-scroll" ref={scrollRef}>
-            <div className="code-virtual-spacer" style={{ height: lineCount * CODE_ROW_HEIGHT }}>
+            <div className="code-virtual-spacer" style={{ height: spacerHeight }}>
               <table
                 className="code-table code-virtual-table"
-                style={{ transform: `translateY(${range.start * CODE_ROW_HEIGHT}px)` }}
+                style={{ transform: `translateY(${topOf(range.start)}px)` }}
               >
                 <thead>
                   <tr>
@@ -114,13 +118,13 @@ export function CodeText({ text, ext: extRaw }: { text: string; ext: string }) {
           </div>
         ) : (
           <div className="code-scroll code-virtual-scroll" ref={scrollRef}>
-            <div className="code-virtual-spacer" style={{ height: lineCount * CODE_ROW_HEIGHT }}>
+            <div className="code-virtual-spacer" style={{ height: spacerHeight }}>
               {visibleLines.map((line) => (
                 <div
                   className="code-line-row"
                   key={line.index}
                   style={{
-                    top: line.index * CODE_ROW_HEIGHT,
+                    top: topOf(line.index),
                     height: CODE_ROW_HEIGHT,
                   }}
                 >

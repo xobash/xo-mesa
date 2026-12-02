@@ -266,7 +266,9 @@ the rest of the exchange continues. An older peer that tries to upload one gets
 a per-file error. On Windows a OneDrive file that is online-only (not on the
 device) is never hashed or silently left out, because a missing file could look
 like a deletion: the scan lists it with the remedy "make this folder available
-offline", and sync stops before any journal or file planning. Acceptance with a
+offline", and sync stops before any journal or file planning. On macOS an
+iCloud Drive file that was evicted (only its placeholder is on the device) is
+reported the same way, with the same not-downloaded error. Acceptance with a
 real online-only file is pending. The local scan reports a
 `node_modules` case variant or a short-name segment (`draft~1.md`) as a scan
 error, like a name Windows cannot hold: sync stops until the user renames it,
@@ -290,16 +292,52 @@ file plus a unique new file with the same bytes becomes a rename. This also
 recovers an operation made outside Mesa or interrupted between a filesystem
 change and the next sync.
 
+The journal file holds the operations, the acknowledgements and the peer
+records. The two kinds of file list, the manifest snapshot and one common
+version list per peer, are each as large as the vault, and most journal steps
+do not read them. Each list is its own hidden file beside the journal
+(`.mesa-sync-part-<SHA-256>.json`), named by the SHA-256 of its bytes, and the
+journal file names the lists it uses. The journal file is the one commit
+point: a list is written and flushed before the journal that names it
+replaces the old journal, and a list is removed only after a journal that no
+longer names it is in place, so an interruption leaves the old journal with
+all of its lists. A list is checked against its name when it is read. A
+missing or damaged list is read as empty, which is the state of a first sync:
+Mesa infers no delete from it, treats a difference with that peer as a
+conflict, and stores the list again after the next complete scan. A list that
+cannot be read for another reason (a lock, a permission) stops that sync
+instead. Every save that writes the journal also removes temporary journal
+files an interrupted save left behind. A journal file from a version without separate lists is read as it
+is and converted at its next save. An older version reads the new journal
+file as a journal with empty lists, the same first-sync state. Lists never
+travel to a peer, and a journal received from a peer cannot name one.
+Measured (release build, macOS, synthetic journal for 50,000 files and two
+peers): recording a peer, applying a peer journal with no operations and
+loading the journal to send it each went from 69 to 98 ms to under 0.1 ms; a
+reconcile of an unchanged vault went from 144 to 102 ms.
+
 Operations are exchanged separately from the file manifest. Current peers
 deliver operations before the final file manifest is compared, then refresh the
 receiver's manifest. This prevents a device that initiates a delete from
-pulling the receiver's old path back in that same run. A scan with any
+pulling the receiver's old path back in that same run. The initiator scans
+its vault a second time only when the peer's journal ran a delete, rename or
+restore here, or when this device's own sync server changed vault files
+(applied another peer's journal or committed a received file) after the first
+scan began; otherwise no file was touched, so the first scan stands and the
+vault is not hashed again. Each transfer still checks the
+file's bytes when it runs. A scan with any
 unreadable path is explicitly incomplete: Mesa stops that sync and retains its
 last complete journal baseline rather than treating omissions as deletions.
 A peer delete or
 rename applies only when the local source still has the exact recorded size and
 hash. If local bytes changed, Mesa keeps them, reports a journal conflict, and
-does not silently delete or move user content. Ambiguous same-byte copies are
+does not silently delete or move user content. A rename that changes only
+letter case or Unicode form (`Note.md` to `note.md`, or a folder `a/` to
+`A/`, one operation per file) names one file on a volume that ignores those
+differences (macOS, Windows): Mesa renames that file or folder in place to the
+new spelling and never removes it. Only two names that are both real entries
+in one folder (hard links) make the source name redundant, and only then is it
+removed. Ambiguous same-byte copies are
 never guessed to be renames. If the original bytes return after a local delete,
 Mesa records a causally ordered restore operation instead of merely retracting
 the tombstone, so a peer that has already received the delete can recover it.
@@ -315,6 +353,9 @@ Network, authorization, and invalid journal responses also stop sync
 before file transfers. The local baseline is not transmitted; a large idle
 vault therefore does not fill the journal exchange. Both directions enforce a
 32 MiB streaming bound for operation backlogs and report an exceeded limit.
+Delivering a journal waits for the upload and for the peer to apply every
+operation before it replies: the wait grows with the journal's size and
+operation count and is capped at 30 minutes.
 
 Removing a saved device retires all journal identities associated with its
 certificate, including identities from earlier vault sessions. Mesa
@@ -328,6 +369,8 @@ explanation; sync with that device once to establish the association. Mesa
 never guesses which offline participant to retire. A permanently unavailable,
 unidentified device still requires journal recovery; its acknowledgement
 requirement is retained.
+Retirement also drops the common version Mesa stored for that device; if it
+is re-added, its first sync treats each difference as a conflict.
 Retirement does not revoke the shared sync key or delete any vault files.
 
 Mesa serializes journal mutation, incoming application, and durable save for a
@@ -339,7 +382,15 @@ operation in an exchanged journal; a name that is only gossiped, with no
 operation, is not admitted, because it could never acknowledge and would stop
 compaction. A journal is refused when it holds more than 131,072 operations,
 more than 256 participants or operation origins, a device name over 128 bytes,
-or an acknowledgement list longer than 139,264 IDs. The receiver also bounds concurrent TLS connections and aborts a
+or an acknowledgement list longer than 139,264 IDs. Mesa never saves a journal
+past these limits or the 32 MiB exchange bound, so the stored journal always
+loads. When one pass would record more deletes and renames than fit (for
+example, a folder of more than 131,072 files removed at once), Mesa records
+none of them, takes the current vault as its new snapshot and logs a warning:
+other devices then keep those files and send them back, and nothing is lost.
+A peer journal whose operations would take this journal past the limits is
+refused before any of its operations runs, and the stored journal stays as it
+was. The receiver also bounds concurrent TLS connections and aborts a
 handshake that does not finish promptly; a slow or hostile peer cannot create
 unbounded server work. Every response to a request without a valid credential,
 including the first-contact identity exchange, closes its connection, so
@@ -369,8 +420,15 @@ A vault with hundreds or thousands of files syncs comfortably:
   timestamps are detected. Concurrent scans share a conservative two-worker
   budget; file bodies are never loaded whole for hashing. Cancellation returns
   no partial manifest, and unreadable files make the scan incomplete.
-- **Timeouts everywhere.** Connect 10 s, stall 60 s, and a per-file total budget
-  scaled by size. A dead peer is an error message, not an infinite silent hang.
+- **Timeouts everywhere.** Connect 10 s. A file transfer fails after 60 s
+  without progress (no reply to a download request, no chunk received, or no
+  chunk taken for sending) and has a total budget scaled by size, so a long
+  upload on a slow link is not cut off while it keeps moving. After a whole
+  upload is handed over, the peer verifies and commits it before it replies;
+  only the total budget bounds that wait. Requests that wait for the peer to work (the manifest,
+  journal delivery, the sync base) have only their total budget: the peer
+  sends nothing while it hashes its vault or applies a journal. A dead peer
+  is an error message, not an infinite silent hang.
 - **Per-file failure isolation.** One unreadable or failed file is recorded in
   the report and the console; every other file still syncs.
 - **Verified commits.** Every pulled file is checked against its
@@ -535,7 +593,9 @@ Do not discard recovery files to bypass an upgrade error.
 
 Native sync takes a shared vault-access lease. A reviewed research apply
 holds exclusive access through publication and recovery, so Mesa does not
-sync a partially applied proposal. After a crash, recovery runs before a
+sync a partially applied proposal. A request to this device's sync server
+keeps the lease until its file work ends, even when the request itself was
+dropped (a client that disconnected, a stopped server). After a crash, recovery runs before a
 new transfer. External applications are outside this coordination boundary.
 
 ## Transfer budgets

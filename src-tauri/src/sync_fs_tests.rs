@@ -127,6 +127,16 @@ fn save_journal(root: &Path, journal: &SyncJournal) -> std::io::Result<()> {
     save_journal_unlocked(root, journal).map(|_| ())
 }
 
+/// The journal with both file lists, as tests inspect it.
+fn load_journal_unlocked(root: &Path) -> std::io::Result<SyncJournal> {
+    load_journal_with_state(root, HeldParts::ALL).map(|(journal, _)| journal)
+}
+
+fn load_journal(root: &Path) -> std::io::Result<SyncJournal> {
+    let _guard = journal_guard()?;
+    load_journal_unlocked(root)
+}
+
 fn merge_journal(root: &Path, remote: &SyncJournal) -> std::io::Result<SyncJournal> {
     let _guard = journal_guard()?;
     let mut local = load_journal_unlocked(root)?;
@@ -341,7 +351,8 @@ fn incoming_sync_bases_need_a_bound_unretired_peer_and_stay_bounded() {
     assert_eq!(peer_baseline(&dir, "known").unwrap(), base());
     retire_journal_peer(&dir, "known").unwrap();
     assert!(save_bound_peer_baseline(&dir, "known", base()).is_err());
-    for index in 1..MAX_JOURNAL_PEERS {
+    // Retiring `known` dropped its base, so the cap counts only these.
+    for index in 0..MAX_JOURNAL_PEERS {
         save_peer_baseline(&dir, &format!("peer-{index}"), base()).unwrap();
     }
     assert!(save_peer_baseline(&dir, "one-more", base()).is_err());
@@ -1895,10 +1906,13 @@ fn incomplete_scan_never_replaces_the_complete_journal_baseline() {
         &partial,
         &[("locked".to_string(), "permission denied".to_string())],
     )
-    .unwrap();
+    .unwrap()
+    .journal;
     assert!(journal.operations.is_empty());
-    assert_eq!(journal.known.len(), 1);
-    assert_eq!(journal.known[0].rel, "keep.md");
+    let stored = load_journal(&dir).unwrap();
+    assert!(stored.operations.is_empty());
+    assert_eq!(stored.known.len(), 1);
+    assert_eq!(stored.known[0].rel, "keep.md");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1935,6 +1949,8 @@ fn merged_journal_keeps_numeric_device_order() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let remote = SyncJournal {
+        parts: PartRefs::default(),
+        held: HeldParts::ALL,
         version: JOURNAL_VERSION,
         device: "peer".to_string(),
         next_sequence: 11,
@@ -2000,6 +2016,8 @@ fn apply_incoming_journal_applies_and_acks_received_delete() {
         hash: crate::hex::sha256_hex(b"remote"),
     };
     let incoming = SyncJournal {
+        parts: PartRefs::default(),
+        held: HeldParts::ALL,
         version: JOURNAL_VERSION,
         device: "peer".to_string(),
         next_sequence: 2,
@@ -2045,6 +2063,8 @@ fn compaction_waits_for_offline_known_peer_ack() {
         hash: crate::hex::sha256_hex(b"gone"),
     };
     let mut journal = SyncJournal {
+        parts: PartRefs::default(),
+        held: HeldParts::ALL,
         version: JOURNAL_VERSION,
         device: "local".to_string(),
         next_sequence: 2,
@@ -2276,6 +2296,8 @@ fn incoming_journal_rejects_malformed_operation_identity() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let incoming = SyncJournal {
+        parts: PartRefs::default(),
+        held: HeldParts::ALL,
         version: JOURNAL_VERSION,
         device: "peer".to_string(),
         next_sequence: 2,
@@ -2333,6 +2355,8 @@ fn incoming_rename_chain_uses_numeric_sequence_not_wire_order() {
         hash,
     };
     let incoming = SyncJournal {
+        parts: PartRefs::default(),
+        held: HeldParts::ALL,
         version: JOURNAL_VERSION,
         device: "peer".to_string(),
         next_sequence: 3,
@@ -2441,6 +2465,8 @@ fn peer_path_policy_rejects_hidden_and_ignored_segments() {
 #[test]
 fn incoming_journal_rejects_hidden_sources_and_destinations() {
     let op = |kind, from: &str, to: Option<&str>| SyncJournal {
+        parts: PartRefs::default(),
+        held: HeldParts::ALL,
         version: JOURNAL_VERSION,
         device: "peer".to_string(),
         next_sequence: 2,
@@ -2527,7 +2553,9 @@ fn load_repairs_a_journal_holding_operations_peers_refuse() {
         });
     }
     journal.next_sequence = 3;
-    save_journal(&v.0, &journal).unwrap();
+    // Written as an older version wrote it: today's save refuses such a journal.
+    let bytes = stored_journal_bytes(&journal, &PartRefs::default()).unwrap();
+    std::fs::write(v.0.join(JOURNAL_FILE), bytes).unwrap();
     let loaded = load_journal(&v.0).expect("journal written by an older walk must load");
     let froms: Vec<_> = loaded
         .operations
@@ -2812,7 +2840,7 @@ fn unchanged_journal_steps_do_not_rewrite_the_file() {
     let based = stamp(&journal_file);
     assert_ne!(based, bound, "a new baseline was not saved");
     pause();
-    save_peer_baseline(&dir, &fingerprint, base).unwrap();
+    save_peer_baseline(&dir, &fingerprint, base.clone()).unwrap();
     assert_eq!(stamp(&journal_file), based, "identical baseline rewrote");
 
     pause();
@@ -2825,7 +2853,12 @@ fn unchanged_journal_steps_do_not_rewrite_the_file() {
         based,
         "a changed manifest was not saved"
     );
-    assert_eq!(load_journal(&dir).unwrap(), after);
+    let stored = load_journal(&dir).unwrap();
+    assert_eq!(stored.known, after.known);
+    assert_eq!(stored.operations, after.operations);
+    assert_eq!(stored.peer_bindings, after.peer_bindings);
+    assert_eq!(stored.peer_bases.get(&fingerprint), Some(&base));
+    assert_eq!(peer_baseline(&dir, &fingerprint).unwrap(), base);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3089,4 +3122,692 @@ fn unsupported_atomic_replace_is_a_clear_refusal() {
     );
     let other = replace_error(std::io::Error::other("denied"));
     assert!(!other.to_string().contains("unsupported-filesystem"));
+}
+
+/// A small vault with a reconciled journal and one peer base; returns the
+/// folder, the peer fingerprint and the base.
+fn vault_with_stored_lists(name: &str) -> (PathBuf, String, Vec<JournalEntry>) {
+    let dir = std::env::temp_dir().join(format!("mesa-journal-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.md"), b"alpha").unwrap();
+    std::fs::write(dir.join("b.md"), b"beta").unwrap();
+    let (manifest, _) = build_manifest(&dir);
+    reconcile_journal(&dir, &manifest).unwrap();
+    let fingerprint = "cd".repeat(32);
+    bind_journal_peer(&dir, &fingerprint, "peer-device", false).unwrap();
+    let base = vec![JournalEntry {
+        rel: "a.md".into(),
+        size: 5,
+        hash: crate::hex::sha256_hex(b"alpha"),
+    }];
+    save_peer_baseline(&dir, &fingerprint, base.clone()).unwrap();
+    (dir, fingerprint, base)
+}
+
+fn journal_file_json(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(dir.join(JOURNAL_FILE)).unwrap()).unwrap()
+}
+
+fn part_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(JOURNAL_PART_PREFIX))
+        .collect();
+    names.sort();
+    names
+}
+
+fn part_name(digest: &str) -> String {
+    format!("{JOURNAL_PART_PREFIX}{digest}.json")
+}
+
+/// THE JOURNAL FILE NAMES ITS FILE LISTS; EACH LIST IS A PART.
+///
+/// The journal file holds no file list. Each list is a part named by the
+/// SHA-256 of its bytes, an unchanged list keeps its part, and a part that no
+/// journal names is removed after the journal that replaced it is in place.
+#[test]
+fn journal_file_lists_are_parts_named_by_their_digest() {
+    let (dir, fingerprint, base) = vault_with_stored_lists("parts");
+    let file = journal_file_json(&dir);
+    assert_eq!(file["known"], serde_json::json!([]));
+    assert_eq!(file["peer_bases"], serde_json::json!({}));
+    let known_digest = file["parts"]["known"].as_str().unwrap().to_string();
+    let base_digest = file["parts"]["peer_bases"][&fingerprint]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut expected = vec![part_name(&known_digest), part_name(&base_digest)];
+    expected.sort();
+    assert_eq!(part_files(&dir), expected);
+    for digest in [&known_digest, &base_digest] {
+        let bytes = std::fs::read(dir.join(part_name(digest))).unwrap();
+        assert_eq!(&crate::hex::sha256_hex(&bytes), digest);
+    }
+    let stored_base: Vec<JournalEntry> =
+        serde_json::from_slice(&std::fs::read(dir.join(part_name(&base_digest))).unwrap()).unwrap();
+    assert_eq!(stored_base, base);
+
+    let stored = load_journal(&dir).unwrap();
+    assert_eq!(
+        stored
+            .known
+            .iter()
+            .map(|e| e.rel.as_str())
+            .collect::<Vec<_>>(),
+        ["a.md", "b.md"]
+    );
+    assert_eq!(stored.peer_bases.get(&fingerprint), Some(&base));
+    assert_eq!(peer_baseline(&dir, &fingerprint).unwrap(), base);
+    assert!(peer_baseline(&dir, &"ef".repeat(32)).unwrap().is_empty());
+
+    // A new manifest gets a new part; the old one goes, the peer base stays.
+    std::fs::write(dir.join("c.md"), b"gamma").unwrap();
+    let (changed, _) = build_manifest(&dir);
+    reconcile_journal(&dir, &changed).unwrap();
+    let next_digest = journal_file_json(&dir)["parts"]["known"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(next_digest, known_digest);
+    let mut expected = vec![part_name(&next_digest), part_name(&base_digest)];
+    expected.sort();
+    assert_eq!(part_files(&dir), expected);
+    assert_eq!(load_journal(&dir).unwrap().known.len(), 3);
+    assert_eq!(peer_baseline(&dir, &fingerprint).unwrap(), base);
+    // The scan and the sync manifest never list the parts or the journal.
+    assert!(changed.iter().all(|entry| !entry.rel.starts_with('.')));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Steps that work on operations and peer records load neither file list and
+/// must leave both exactly as stored.
+#[test]
+fn steps_without_file_lists_keep_the_stored_lists() {
+    let (dir, fingerprint, base) = vault_with_stored_lists("core-steps");
+    let before = load_journal(&dir).unwrap();
+    let parts_before = part_files(&dir);
+
+    bind_journal_peer(&dir, &fingerprint, "second-device", false).unwrap();
+    let mut remote = SyncJournal::empty("peer-device".into());
+    remote.applied.push("someone:1".into());
+    let (returned, outcomes) = apply_incoming_journal(&dir, &remote).unwrap();
+    assert!(outcomes.is_empty());
+    assert!(
+        returned.known.is_empty(),
+        "a step without the manifest must not hold it"
+    );
+    let wire = load_journal_for_wire(&dir).unwrap();
+    assert!(wire.known.is_empty() && wire.peer_bases.is_empty());
+    assert_eq!(wire.operations, before.operations);
+    retire_journal_peers(&dir, &["ef".repeat(32)]).unwrap();
+
+    let after = load_journal(&dir).unwrap();
+    assert_eq!(after.known, before.known);
+    assert_eq!(after.peer_bases.get(&fingerprint), Some(&base));
+    assert_eq!(after.parts, before.parts);
+    assert_eq!(part_files(&dir), parts_before);
+    assert!(after.peer_bindings[&fingerprint].contains(&"second-device".to_string()));
+    assert!(after.retired_fingerprints.contains(&"ef".repeat(32)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A journal file written before parts existed carries both lists itself. It
+/// is read as it is, by every step, and its lists move to parts at the next
+/// save without a change.
+#[test]
+fn journal_from_before_parts_is_read_whole_and_moved_to_parts() {
+    let (dir, fingerprint, base) = vault_with_stored_lists("legacy");
+    let full = load_journal(&dir).unwrap();
+    for name in part_files(&dir) {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    // `SyncJournal` serializes as the old single file: lists inside, no references.
+    let legacy = serde_json::to_vec(&full).unwrap();
+    assert!(!String::from_utf8_lossy(&legacy).contains("\"parts\""));
+    std::fs::write(dir.join(JOURNAL_FILE), &legacy).unwrap();
+
+    let read = load_journal(&dir).unwrap();
+    assert_eq!(read.known, full.known);
+    assert_eq!(read.peer_bases, full.peer_bases);
+    assert_eq!(peer_baseline(&dir, &fingerprint).unwrap(), base);
+    assert!(part_files(&dir).is_empty(), "reading must not write");
+
+    // A step that asks for no list still holds both, and its save moves them.
+    bind_journal_peer(&dir, &fingerprint, "another-device", false).unwrap();
+    let file = journal_file_json(&dir);
+    assert_eq!(file["known"], serde_json::json!([]));
+    assert_eq!(file["peer_bases"], serde_json::json!({}));
+    assert_eq!(part_files(&dir).len(), 2);
+    let moved = load_journal(&dir).unwrap();
+    assert_eq!(moved.known, full.known);
+    assert_eq!(moved.peer_bases, full.peer_bases);
+    assert_eq!(moved.operations, full.operations);
+
+    // The same holds when the first step is a new peer base.
+    for name in part_files(&dir) {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    std::fs::write(dir.join(JOURNAL_FILE), &legacy).unwrap();
+    let newer = vec![JournalEntry {
+        rel: "b.md".into(),
+        size: 4,
+        hash: crate::hex::sha256_hex(b"beta"),
+    }];
+    save_peer_baseline(&dir, &fingerprint, newer.clone()).unwrap();
+    let after = load_journal(&dir).unwrap();
+    assert_eq!(after.known, full.known);
+    assert_eq!(after.peer_bases.get(&fingerprint), Some(&newer));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A version of Mesa without parts reads the new journal file as a journal
+/// with empty lists and all operations: its safe first-sync state.
+#[test]
+fn journal_file_reads_as_empty_lists_without_part_support() {
+    let (dir, _, _) = vault_with_stored_lists("older-reader");
+    std::fs::remove_file(dir.join("b.md")).unwrap();
+    let (manifest, _) = build_manifest(&dir);
+    reconcile_journal(&dir, &manifest).unwrap();
+    // Parsing with the journal type alone is what an older version does.
+    let older: SyncJournal =
+        serde_json::from_slice(&std::fs::read(dir.join(JOURNAL_FILE)).unwrap()).unwrap();
+    assert!(older.known.is_empty() && older.peer_bases.is_empty());
+    assert_eq!(older.version, JOURNAL_VERSION);
+    assert_eq!(older.operations.len(), 1);
+    assert_eq!(older.operations[0].from, "b.md");
+    assert!(
+        older.parts.is_empty(),
+        "the journal type itself never reads references"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A journal received from a peer cannot name parts: the references are read
+/// only from the local journal file, and only as 64 lowercase hex characters.
+#[test]
+fn part_references_come_only_from_the_local_file_and_only_as_digests() {
+    let (dir, fingerprint, _) = vault_with_stored_lists("refs");
+    let digest = journal_file_json(&dir)["parts"]["known"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let from_peer: SyncJournal = serde_json::from_str(&format!(
+        r#"{{"version":2,"device":"peer","next_sequence":1,"operations":[],"known":[],"parts":{{"known":"{digest}"}}}}"#
+    ))
+    .unwrap();
+    assert!(from_peer.parts.is_empty());
+
+    // A reference that is not a digest never becomes a file name.
+    std::fs::write(
+        dir.join("outside.json"),
+        br#"[{"rel":"planted.md","size":1,"hash":"00"}]"#,
+    )
+    .unwrap();
+    let mut file = journal_file_json(&dir);
+    file["parts"]["known"] = serde_json::json!("../outside");
+    file["parts"]["peer_bases"][&fingerprint] = serde_json::json!(digest.to_uppercase());
+    std::fs::write(dir.join(JOURNAL_FILE), serde_json::to_vec(&file).unwrap()).unwrap();
+    let read = load_journal(&dir).unwrap();
+    assert!(read.known.is_empty());
+    assert!(read.peer_bases.is_empty());
+    assert!(read.parts.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A missing or damaged part is an empty list, never an error and never a
+/// reason to delete: the next complete scan stores the list again.
+#[test]
+fn missing_or_damaged_part_is_an_empty_list_and_infers_no_delete() {
+    let (dir, fingerprint, base) = vault_with_stored_lists("damaged");
+    let file = journal_file_json(&dir);
+    let known = part_name(file["parts"]["known"].as_str().unwrap());
+    let base_part = part_name(file["parts"]["peer_bases"][&fingerprint].as_str().unwrap());
+
+    std::fs::remove_file(dir.join(&known)).unwrap();
+    std::fs::write(dir.join(&base_part), b"[]").unwrap(); // right name, other bytes
+    let read = load_journal(&dir).unwrap();
+    assert!(read.known.is_empty());
+    assert_eq!(read.peer_bases.get(&fingerprint), Some(&Vec::new()));
+    assert!(peer_baseline(&dir, &fingerprint).unwrap().is_empty());
+
+    // With the manifest gone, a file removed meanwhile is not a recorded delete.
+    std::fs::remove_file(dir.join("b.md")).unwrap();
+    let (manifest, _) = build_manifest(&dir);
+    let journal = reconcile_journal(&dir, &manifest).unwrap();
+    assert!(journal.operations.is_empty());
+    assert_eq!(load_journal(&dir).unwrap().known.len(), 1);
+
+    // Storing the same base again replaces the damaged part.
+    save_peer_baseline(&dir, &fingerprint, base.clone()).unwrap();
+    assert_eq!(peer_baseline(&dir, &fingerprint).unwrap(), base);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The journal file is the commit point: a part that was written without a
+/// journal naming it (a crash before the journal save) changes nothing, and
+/// the next save that changes the references removes it.
+#[test]
+fn part_without_a_journal_naming_it_is_ignored_then_removed() {
+    let (dir, fingerprint, base) = vault_with_stored_lists("orphan");
+    let before = load_journal(&dir).unwrap();
+    let orphan = write_part(
+        &dir,
+        &[JournalEntry {
+            rel: "never-committed.md".into(),
+            size: 1,
+            hash: "00".repeat(32),
+        }],
+    )
+    .unwrap();
+    assert!(dir.join(part_name(&orphan)).exists());
+    let after_crash = load_journal(&dir).unwrap();
+    assert_eq!(after_crash, before);
+    assert_eq!(peer_baseline(&dir, &fingerprint).unwrap(), base);
+
+    std::fs::write(dir.join("c.md"), b"gamma").unwrap();
+    let (changed, _) = build_manifest(&dir);
+    reconcile_journal(&dir, &changed).unwrap();
+    assert!(!dir.join(part_name(&orphan)).exists());
+    assert_eq!(part_files(&dir).len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Binding a peer and applying its journal in one step stores what the two
+/// separate steps stored, and keeps the binding when the journal is refused.
+#[test]
+fn bound_apply_matches_bind_then_apply_and_keeps_the_binding_on_refusal() {
+    let (separate, fingerprint, _) = vault_with_stored_lists("bind-separate");
+    let (together, _, _) = vault_with_stored_lists("bind-together");
+    let mut incoming = SyncJournal::empty("new-device".into());
+    incoming.applied.push("someone:1".into());
+    incoming.peers_seen.push("new-device".into());
+
+    bind_journal_peer(&separate, &fingerprint, &incoming.device, false).unwrap();
+    apply_incoming_journal(&separate, &incoming).unwrap();
+    let (_, outcomes) =
+        apply_bound_incoming_journal(&together, Some(&fingerprint), &incoming).unwrap();
+    assert!(outcomes.is_empty());
+    let a = load_journal(&separate).unwrap();
+    let b = load_journal(&together).unwrap();
+    assert!(b.peer_bindings[&fingerprint].contains(&"new-device".to_string()));
+    assert!(b.peers_seen.contains(&"new-device".to_string()));
+    assert_eq!(b.peer_bindings, a.peer_bindings);
+    assert_eq!(b.peers_seen, a.peers_seen);
+    assert_eq!(b.acked_by, a.acked_by);
+    assert_eq!(b.retired_peers, a.retired_peers);
+    assert_eq!(
+        (b.known.len(), b.peer_bases.len()),
+        (a.known.len(), a.peer_bases.len())
+    );
+
+    // A journal that fails validation is refused; its sender is still bound.
+    let mut refused = SyncJournal::empty("refused-device".into());
+    refused.version = 1;
+    assert!(apply_bound_incoming_journal(&together, Some(&fingerprint), &refused).is_err());
+    let after = load_journal(&together).unwrap();
+    assert!(after.peer_bindings[&fingerprint].contains(&"refused-device".to_string()));
+    assert_eq!(after.operations, b.operations);
+    assert_eq!(after.known, b.known);
+    // Without a sender nothing is bound.
+    let unbound = SyncJournal::empty("anonymous-device".into());
+    apply_bound_incoming_journal(&together, None, &unbound).unwrap();
+    assert!(load_journal(&together)
+        .unwrap()
+        .peer_bindings
+        .values()
+        .all(|devices| !devices.contains(&"anonymous-device".to_string())));
+    let _ = std::fs::remove_dir_all(&separate);
+    let _ = std::fs::remove_dir_all(&together);
+}
+
+/// The quick check for an unchanged vault must agree with the full reconcile:
+/// it may skip the work only when the full reconcile would change nothing.
+#[test]
+fn unchanged_vault_check_never_hides_a_change() {
+    let (dir, _, _) = vault_with_stored_lists("unchanged-check");
+    let (manifest, _) = build_manifest(&dir);
+    let stored = load_journal(&dir).unwrap();
+    let again = reconcile_journal(&dir, &manifest).unwrap();
+    assert_eq!(again.known, stored.known);
+    assert!(again.operations.is_empty());
+
+    // A name peers refuse is in the walk but never in the known list.
+    let mut with_refused = manifest.clone();
+    with_refused.insert(
+        0,
+        ManifestEntry {
+            rel: ".hidden/x.md".into(),
+            size: 1,
+            hash: "00".repeat(32),
+        },
+    );
+    let same = reconcile_journal(&dir, &with_refused).unwrap();
+    assert_eq!(same.known, stored.known);
+    assert!(same.operations.is_empty());
+
+    // Changed bytes at the same path, an added file and a removed file are all seen.
+    std::fs::write(dir.join("a.md"), b"alpha changed").unwrap();
+    let (edited, _) = build_manifest(&dir);
+    assert_ne!(
+        reconcile_journal(&dir, &edited).unwrap().known,
+        stored.known
+    );
+    std::fs::write(dir.join("c.md"), b"gamma").unwrap();
+    let (added, _) = build_manifest(&dir);
+    assert_eq!(reconcile_journal(&dir, &added).unwrap().known.len(), 3);
+    std::fs::remove_file(dir.join("b.md")).unwrap();
+    let (removed, _) = build_manifest(&dir);
+    let after = reconcile_journal(&dir, &removed).unwrap();
+    assert_eq!(after.known.len(), 2);
+    let deletes: Vec<_> = after
+        .operations
+        .iter()
+        .filter(|op| op.kind == JournalOperationKind::Delete)
+        .map(|op| op.from.as_str())
+        .collect();
+    assert_eq!(deletes, ["b.md"]);
+
+    // With a delete of this device in the journal, an unchanged manifest still
+    // runs the full reconcile, and the file's return becomes a restore.
+    let quiet = reconcile_journal(&dir, &removed).unwrap();
+    assert_eq!(quiet.operations, after.operations);
+    std::fs::write(dir.join("b.md"), b"beta").unwrap();
+    let (back, _) = build_manifest(&dir);
+    let restored = reconcile_journal(&dir, &back).unwrap();
+    assert!(restored
+        .operations
+        .iter()
+        .any(|op| op.kind == JournalOperationKind::Restore && op.from == "b.md"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fresh, empty scratch folder for one test.
+fn scratch_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("mesa-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// True when `dir` resolves names without regard to letter case.
+fn volume_folds_case(dir: &Path) -> bool {
+    std::fs::write(dir.join("Probe.tmp"), b"p").unwrap();
+    let folds = dir.join("probe.tmp").exists();
+    std::fs::remove_file(dir.join("Probe.tmp")).unwrap();
+    folds
+}
+
+/// The entries of `dir` exactly as the directory spells them, sorted.
+fn spelled_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn rename_op(sequence: u64, from: &str, to: &str, bytes: &[u8]) -> JournalOperation {
+    JournalOperation {
+        id: format!("peer:{sequence}"),
+        device: "peer".into(),
+        sequence,
+        at_ms: 0,
+        kind: JournalOperationKind::Rename,
+        from: from.into(),
+        to: Some(to.into()),
+        size: bytes.len() as u64,
+        hash: crate::hex::sha256_hex(bytes),
+    }
+}
+
+/// A rename that changes only letter case names one file on a volume that
+/// folds case. Applying it changes the spelling and never removes the file;
+/// applying it again changes nothing.
+#[test]
+fn case_only_rename_respells_the_file_and_never_deletes_it() {
+    let dir = scratch_dir("case-rename");
+    if !volume_folds_case(&dir) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    std::fs::write(dir.join("Note.md"), b"body").unwrap();
+    let op = rename_op(1, "Note.md", "note.md", b"body");
+    assert_eq!(
+        apply_journal_operation(&dir, &op).unwrap(),
+        JournalApply::Applied
+    );
+    assert_eq!(spelled_names(&dir), ["note.md"]);
+    assert_eq!(std::fs::read(dir.join("note.md")).unwrap(), b"body");
+    let again = apply_journal_operation(&dir, &op).unwrap();
+    assert!(matches!(
+        again,
+        JournalApply::Applied | JournalApply::AlreadyApplied
+    ));
+    assert_eq!(spelled_names(&dir), ["note.md"]);
+    assert_eq!(std::fs::read(dir.join("note.md")).unwrap(), b"body");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder renamed by letter case arrives as one rename per file. The folder
+/// takes the new spelling and every file stays.
+#[test]
+fn case_only_folder_rename_respells_the_folder_and_keeps_every_file() {
+    let dir = scratch_dir("case-folder");
+    if !volume_folds_case(&dir) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("a/x.md"), b"ex").unwrap();
+    std::fs::write(dir.join("a/y.md"), b"why").unwrap();
+    for op in [
+        rename_op(1, "a/x.md", "A/x.md", b"ex"),
+        rename_op(2, "a/y.md", "A/y.md", b"why"),
+    ] {
+        assert!(matches!(
+            apply_journal_operation(&dir, &op).unwrap(),
+            JournalApply::Applied | JournalApply::AlreadyApplied
+        ));
+    }
+    assert_eq!(spelled_names(&dir), ["A"]);
+    assert_eq!(spelled_names(&dir.join("A")), ["x.md", "y.md"]);
+    assert_eq!(std::fs::read(dir.join("A/x.md")).unwrap(), b"ex");
+    assert_eq!(std::fs::read(dir.join("A/y.md")).unwrap(), b"why");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rename between the decomposed and composed spelling of one name, on a
+/// volume that treats them as one entry, respells it and keeps the file.
+#[test]
+fn normalization_only_rename_respells_the_file_and_never_deletes_it() {
+    let dir = scratch_dir("nfc-rename");
+    let decomposed = "cafe\u{301}.md";
+    let composed = "caf\u{e9}.md";
+    std::fs::write(dir.join(decomposed), b"cup").unwrap();
+    if !dir.join(composed).exists() || spelled_names(&dir) != [decomposed] {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let op = rename_op(1, decomposed, composed, b"cup");
+    assert!(matches!(
+        apply_journal_operation(&dir, &op).unwrap(),
+        JournalApply::Applied | JournalApply::AlreadyApplied
+    ));
+    assert_eq!(spelled_names(&dir), [composed]);
+    assert_eq!(std::fs::read(dir.join(composed)).unwrap(), b"cup");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two real hard links are two entries: a rename from one onto the other
+/// still removes the source name and keeps the bytes under the target.
+#[cfg(unix)]
+#[test]
+fn rename_onto_a_real_hard_link_still_removes_the_source_name() {
+    let dir = scratch_dir("hard-link-rename");
+    std::fs::write(dir.join("one.md"), b"same").unwrap();
+    std::fs::hard_link(dir.join("one.md"), dir.join("two.md")).unwrap();
+    let op = rename_op(1, "one.md", "two.md", b"same");
+    assert_eq!(
+        apply_journal_operation(&dir, &op).unwrap(),
+        JournalApply::AlreadyApplied
+    );
+    assert_eq!(spelled_names(&dir), ["two.md"]);
+    assert_eq!(std::fs::read(dir.join("two.md")).unwrap(), b"same");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Deleting more files at once than one journal can hold records none of
+/// those deletes: the journal stays loadable and other devices keep the files.
+#[test]
+fn a_reconcile_beyond_the_journal_limits_records_nothing_and_stays_loadable() {
+    let dir = scratch_dir("journal-cap");
+    let hash = "ab".repeat(32);
+    let manifest: Vec<ManifestEntry> = (0..=MAX_JOURNAL_OPERATIONS)
+        .map(|i| manifest_entry(&format!("n{i}.md"), 1, &hash))
+        .collect();
+    reconcile_journal(&dir, &manifest).unwrap();
+    let reconciled = reconcile_complete_journal(&dir, &[], &[]);
+    assert!(load_journal_for_wire(&dir).is_ok());
+    let stored = load_journal(&dir).unwrap();
+    assert!(stored.operations.is_empty());
+    assert!(stored.known.is_empty());
+    let reconciled = reconciled.unwrap();
+    assert!(reconciled.journal.operations.is_empty());
+    assert!(reconciled
+        .warning
+        .is_some_and(|warning| warning.contains("none were recorded")));
+    // A pass within the limits records its delete again.
+    reconcile_journal(&dir, &manifest[..1]).unwrap();
+    let next = reconcile_complete_journal(&dir, &[], &[]).unwrap();
+    assert!(next.warning.is_none());
+    assert_eq!(next.journal.operations.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save that would exceed the operation count or the exchange size is
+/// refused, and the journal file stays as it was.
+#[test]
+fn an_over_limit_journal_is_never_saved() {
+    let (dir, _, _) = vault_with_stored_lists("journal-refused-save");
+    let before = load_journal(&dir).unwrap();
+    let device = before.device.clone();
+    let mut too_many = before.clone();
+    too_many.operations = (1..=MAX_JOURNAL_OPERATIONS as u64 + 1)
+        .map(|sequence| delete_op(&device, sequence))
+        .collect();
+    too_many.next_sequence = MAX_JOURNAL_OPERATIONS as u64 + 2;
+    assert!(save_journal(&dir, &too_many).is_err());
+    assert_eq!(load_journal(&dir).unwrap(), before);
+
+    let long_folder = vec!["f".repeat(250); 15].join("/");
+    let mut too_large = before.clone();
+    too_large.operations = (1..=9_000u64)
+        .map(|sequence| {
+            let mut op = delete_op(&device, sequence);
+            op.from = format!("{long_folder}/{sequence}.md");
+            op
+        })
+        .collect();
+    too_large.next_sequence = 9_001;
+    assert!(validate_journal(&too_large, "test").is_ok());
+    assert!(save_journal(&dir, &too_large).is_err());
+    assert_eq!(load_journal(&dir).unwrap(), before);
+    assert!(journal_wire_bytes(&load_journal_for_wire(&dir).unwrap()).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Retiring a peer drops its common base: the journal no longer names it and
+/// its part file goes, so bases never pile up toward the peer cap.
+#[test]
+fn retiring_a_peer_drops_its_sync_base_and_part() {
+    let (dir, fingerprint, _) = vault_with_stored_lists("retire-base");
+    let digest = journal_file_json(&dir)["parts"]["peer_bases"][&fingerprint]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(dir.join(part_name(&digest)).exists());
+    retire_journal_peer(&dir, &fingerprint).unwrap();
+    assert!(journal_file_json(&dir)["parts"]["peer_bases"]
+        .get(&fingerprint)
+        .is_none());
+    assert!(!dir.join(part_name(&digest)).exists());
+    assert!(peer_baseline(&dir, &fingerprint).unwrap().is_empty());
+    assert!(load_journal(&dir).unwrap().peer_bases.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A temporary journal or part file left by an interrupted save is removed
+/// by the next save that changes the stored parts.
+#[test]
+fn a_save_that_changes_parts_removes_stale_journal_temporaries() {
+    let (dir, _, _) = vault_with_stored_lists("stale-temp");
+    let stale = dir.join(".mesa-sync-journal-1a2b3c.tmp");
+    std::fs::write(&stale, b"half written").unwrap();
+    std::fs::write(dir.join("c.md"), b"gamma").unwrap();
+    let (changed, _) = build_manifest(&dir);
+    reconcile_journal(&dir, &changed).unwrap();
+    assert!(!stale.exists());
+    assert!(dir.join(JOURNAL_FILE).exists());
+    assert_eq!(std::fs::read(dir.join("c.md")).unwrap(), b"gamma");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sweep does not wait for a file list to change: any save that writes
+/// the journal removes a temporary an interrupted save left.
+#[test]
+fn a_save_that_changes_no_file_list_still_removes_stale_temporaries() {
+    let (dir, _, _) = vault_with_stored_lists("stale-temp-core");
+    let stale = dir.join(".mesa-sync-journal-9f8e7d.tmp");
+    std::fs::write(&stale, b"half written").unwrap();
+    bind_journal_peer(&dir, "fingerprint", "peer", true).unwrap();
+    assert!(!stale.exists());
+    assert!(load_journal_for_wire(&dir).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Purging a Deleted-files item never needs a name to be UTF-8: a tree that
+/// holds a Linux file name with an invalid byte is removed whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_removal_handles_names_that_are_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = scratch_dir("non-utf8-tree");
+    std::fs::create_dir_all(root.join("item/sub")).unwrap();
+    let odd = std::ffi::OsStr::from_bytes(b"\xff.md");
+    std::fs::write(root.join("item").join(odd), b"x").unwrap();
+    std::fs::write(root.join("item/sub").join(odd), b"y").unwrap();
+    RootedTarget::resolve_local(&root, "item", false)
+        .unwrap()
+        .remove_tree_no_follow(8, 100)
+        .unwrap();
+    assert!(!root.join("item").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An online-only cloud file (macOS: evicted iCloud Drive file) is reported
+/// by the scan and never listed for hashing, which would download it.
+#[cfg(unix)]
+#[test]
+fn an_online_only_file_is_a_scan_error_and_is_never_hashed() {
+    let v = ManifestVault::new("online-only");
+    std::fs::write(v.0.join("local.md"), b"here").unwrap();
+    std::fs::write(v.0.join("cloud.md"), b"placeholder").unwrap();
+    crate::sync_core::ONLINE_ONLY_WALK_FAKE.with(|fake| {
+        fake.borrow_mut().insert("cloud.md".to_string());
+    });
+    let (entries, skipped) = build_manifest(&v.0);
+    crate::sync_core::ONLINE_ONLY_WALK_FAKE.with(|fake| fake.borrow_mut().clear());
+    let rels: Vec<_> = entries.iter().map(|entry| entry.rel.as_str()).collect();
+    assert_eq!(rels, ["local.md"]);
+    assert_eq!(
+        skipped,
+        [(
+            "cloud.md".to_string(),
+            crate::sync_core::platform_fs::NOT_DOWNLOADED_SYNC_ERROR.to_string()
+        )]
+    );
 }

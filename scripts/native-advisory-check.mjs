@@ -6,11 +6,14 @@ const trackedWarnings = new Set([
   'RUSTSEC-2024-0429:glib:0.18.5:unsound', 'RUSTSEC-2024-0370:proc-macro-error:1.0.4:unmaintained',
   'RUSTSEC-2026-0370:zvariant:5.15.0:unmaintained', 'RUSTSEC-2026-0371:zbus_names:4.3.4:unmaintained', 'RUSTSEC-2026-0372:zvariant_derive:5.15.0:unmaintained',
 ]);
-// Registry review: no vulnerabilities; all five warnings are informational and
-// Linux-only. Locked Tauri/wry still requires glib 0.18.5. The zbus 5 crates moved
-// into zbus 6 (2026-10-16); secret-service 5.2.0 (keyring) and the latest
-// tauri-plugin-opener 2.7.2 and tauri-plugin-single-instance 2.5.4 still require zbus 5
-// (locked: 2.5.5 and 2.5.2).
+// Registry review 2026-11-28: no vulnerabilities; all five warnings are
+// informational and Linux-only. Locked Tauri 2.12.1 / wry 0.57.0 requires glib
+// 0.18.5; Tauri 2.13.0 with wry 0.58 moved to gtk 0.19 and glib 0.22, so that
+// upgrade plus Linux native acceptance removes the two GTK warnings. The zbus 5
+// crates moved into zbus 6 (2026-10-16); keyring 4.2.0 (through
+// zbus-secret-service-keyring-store 1.0.1 and secret-service 5) and the latest
+// tauri-plugin-opener 2.7.3 and tauri-plugin-single-instance 2.5.5 still
+// require zbus 5 (locked: 2.5.5 and 2.5.2).
 // Cargo locks every optional dependency, so a crate can be in the lock and in
 // the audit without ever being built. These are admitted only while cargo tree
 // finds no use on any target, feature or edge kind; a failed proof rejects them.
@@ -23,7 +26,7 @@ const lockedOnlyWarnings = new Set(['RUSTSEC-2026-0543:chrono:0.4.45:unmaintaine
 // src/backend/vector/mod.rs), which its build.rs sets only for a nightly rustc.
 // No fix: curve25519-dalek 4.2.0 is yanked, spake2 0.5 is pre-release only.
 const provenVulnerabilities = new Map([['RUSTSEC-2026-0620:curve25519-dalek:4.1.3', root => avx512BackendUnbuilt(root)]]);
-export const nativeAdvisoryReview = { reviewedOn: '2026-11-22', reviewBy: '2026-12-21', removal: 'Upgrade the complete Tauri/wry/GTK binding chain and repeat Linux native acceptance; move secret-service and the opener/single-instance plugins to zbus 6 once upstream releases them; move spake2 to a stable release on curve25519-dalek >= 5.1.0.' };
+export const nativeAdvisoryReview = { reviewedOn: '2026-11-28', reviewBy: '2027-01-27', removal: 'Upgrade the complete Tauri/wry/GTK binding chain (Tauri 2.13.0 uses gtk 0.19 and glib 0.22) and repeat Linux native acceptance; move secret-service and the opener/single-instance plugins to zbus 6 once upstream releases them; move spake2 to a stable release on curve25519-dalek >= 5.1.0.' };
 function assertReviewCurrent(now) {
   if (!(now instanceof Date) || !Number.isFinite(now.getTime()) || now.toISOString().slice(0,10) > nativeAdvisoryReview.reviewBy) throw new Error('Tracked native advisory review expired; reassess the compatible upstream upgrade and Linux acceptance.');
 }
@@ -72,21 +75,50 @@ function buildFlagSources(root) {
     ...list('.', name => /^(run|install)\.(sh|cmd|ps1)$/.test(name)),
     ...list('scripts', name => /\.(sh|ps1|cmd|bat|mjs|js)$/.test(name) && !/\.check\.mjs$/.test(name) && name !== 'native-advisory-check.mjs')];
 }
+// Toolchain files that rustup prefers over the root pin for a build in src-tauri.
+const toolchainOverrides = ['rust-toolchain', 'src-tauri/rust-toolchain', 'src-tauri/rust-toolchain.toml'];
+// Environment that picks the compiler or wraps it; any value voids the pin.
+const compilerEnv = ['RUSTC', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC', 'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER'];
+const compilerConfig = /^\s*rustc(-wrapper|-workspace-wrapper)?\s*=/m;
+// The one non-shipping nightly use: the parser fuzz workflow runs cargo-fuzz.
+const fuzzWorkflow = '.github/workflows/parser-fuzz.yml';
+// A toolchain name equal to the pin, optionally with a host triple.
+const isPinned = (name, pin) => name === pin || (name.startsWith(`${pin}-`) && /^[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_-]+$/.test(name.slice(pin.length + 1)));
+// `cargo +<toolchain>` in a build input must name the pin; only the fuzz
+// workflow may run `cargo +nightly... fuzz`.
+function unpinnedCargoToolchain(file, text, pin) {
+  for (const match of text.matchAll(/\bcargo\s+\+([^\s'"`]+)(?:\s+([^\s'"`]+))?/g)) {
+    const [, toolchain, command] = match;
+    if (isPinned(toolchain, pin)) continue;
+    if (file.replaceAll('\\', '/') === fuzzWorkflow && toolchain.startsWith('nightly') && command === 'fuzz') continue;
+    return toolchain;
+  }
+  return null;
+}
 // RUSTSEC-2026-0620 proof: the pinned toolchain is an exact stable release (so
-// the crate's build.rs never sets cfg(nightly)) and no build input or rustc flag
-// environment sets cfg(nightly) or a curve25519_dalek_backend. Throws when unprovable.
+// the crate's build.rs never sets cfg(nightly)), nothing selects another
+// compiler (toolchain files, `cargo +`, compiler environment or config) and no
+// build input or rustc flag environment sets cfg(nightly) or a
+// curve25519_dalek_backend. Throws when unprovable.
 export function avx512BackendUnbuilt(root = process.cwd(), env = process.env) {
   const fail = reason => { throw new Error(`Could not prove the curve25519-dalek AVX-512 backend is unbuilt: ${reason}`); };
   let toolchain = '';
   try { toolchain = readFileSync(join(root, 'rust-toolchain.toml'), 'utf8'); } catch (error) { fail(`rust-toolchain.toml unreadable (${error.code || error.message}).`); }
   const channels = [...toolchain.matchAll(/^\s*channel\s*=\s*"([^"]*)"\s*$/gm)].map(match => match[1]);
   if (channels.length !== 1 || !/^\d+\.\d+\.\d+$/.test(channels[0])) fail(`rust-toolchain.toml must pin one exact stable release, found ${JSON.stringify(channels)}.`);
+  const pin = channels[0];
+  for (const file of toolchainOverrides) if (existsSync(join(root, file))) fail(`${file} overrides the root rust-toolchain.toml.`);
   for (const file of buildFlagSources(root)) {
     let text = '';
     try { text = readFileSync(join(root, file), 'utf8'); } catch (error) { fail(`${file} unreadable (${error.code || error.message}).`); }
     if (dalekCfg.test(text)) fail(`${file} sets cfg(nightly) or curve25519_dalek_backend.`);
+    if (cargoConfigs.includes(file) && compilerConfig.test(text)) fail(`${file} selects a compiler (rustc or a rustc wrapper).`);
+    const other = unpinnedCargoToolchain(file, text, pin);
+    if (other) fail(`${file} runs cargo +${other} instead of the pinned ${pin}.`);
   }
   for (const [name, value] of Object.entries(env)) if (/RUSTFLAGS$/.test(name) && dalekCfg.test(String(value).replaceAll('\x1f', ' '))) fail(`${name} sets cfg(nightly) or curve25519_dalek_backend.`);
+  if (env.RUSTUP_TOOLCHAIN && !isPinned(env.RUSTUP_TOOLCHAIN, pin)) fail(`RUSTUP_TOOLCHAIN selects ${env.RUSTUP_TOOLCHAIN} instead of the pinned ${pin}.`);
+  for (const name of compilerEnv) if (env[name]) fail(`${name} selects a compiler (${env[name]}).`);
   return true;
 }
 // Fails once the review date is at most `days` days away (UTC dates).

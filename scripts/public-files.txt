@@ -151,6 +151,7 @@ src-tauri/src/sync_fs.rs
 src-tauri/src/sync_fs_tests.rs
 src-tauri/src/sync_identity.rs
 src-tauri/src/sync_journal.rs
+src-tauri/src/sync_journal_store.rs
 src-tauri/src/sync_paths.rs
 src-tauri/src/sync_policy.rs
 src-tauri/src/sync_server.rs
@@ -230,6 +231,7 @@ src/components/Editor.tsx
 src/components/EncryptedOfficeGate.test.tsx
 src/components/EncryptedOfficeGate.tsx
 src/components/EpubView.tsx
+src/components/EpubZipView.test.tsx
 src/components/ErrorBoundary.test.tsx
 src/components/ErrorBoundary.tsx
 src/components/FileFallbackView.tsx
@@ -265,6 +267,7 @@ src/components/MarkdownView.test.tsx
 src/components/MarkdownView.tsx
 src/components/MediaPlayer.test.tsx
 src/components/MediaPlayer.tsx
+src/components/MediaView.refresh.test.tsx
 src/components/MediaView.test.tsx
 src/components/MediaView.tsx
 src/components/Modal.test.tsx
@@ -322,6 +325,7 @@ src/components/TagList.test.tsx
 src/components/TagList.tsx
 src/components/TasksModal.test.tsx
 src/components/TasksModal.tsx
+src/components/TextLoadState.tsx
 src/components/TopBar.tsx
 src/components/UpdatesSection.test.tsx
 src/components/UpdatesSection.tsx
@@ -795,6 +799,7 @@ src/lib/rtfEdit.test.ts
 src/lib/rtfEdit.ts
 src/lib/saveIssues.test.ts
 src/lib/saveIssues.ts
+src/lib/scrollWindow.ts
 src/lib/search.test.ts
 src/lib/search.ts
 src/lib/searchEligibility.test.ts

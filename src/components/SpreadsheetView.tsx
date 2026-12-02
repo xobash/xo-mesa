@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { useAppStore } from "../store";
 import type { VaultFile } from "../types";
 import { formatCellRef, MAX_SHEET_COLUMNS, MAX_SHEET_ROWS, type CellRange } from "../lib/cellRef";
@@ -8,7 +8,7 @@ import type { CellView } from "../lib/ooxml/xlsxCells";
 import { DataGrid, type GridCell, type GridCursor } from "./DataGrid";
 import { EncryptedOfficeGate } from "./EncryptedOfficeGate";
 import { FileFallbackView } from "./FileFallbackView";
-import { useXlsxEditor } from "./useXlsxEditor";
+import { useXlsxEditor, XLSX_OPEN_LIMIT } from "./useXlsxEditor";
 
 /** Empty rows and columns shown past the used range, so new cells can be typed. */
 const EXTRA_ROWS = 50;
@@ -47,20 +47,25 @@ function SheetTabs({ names, active, onSelect, renaming, onRename, onRenameDone }
   active: number;
   onSelect: (i: number) => void;
   renaming: boolean;
-  onRename: (name: string) => void;
+  /** False keeps the field open (the refusal is shown by the editor). */
+  onRename: (name: string) => boolean;
   onRenameDone: () => void;
 }) {
   const [value, setValue] = useState("");
-  useEffect(() => { if (renaming) setValue(names[active]?.name ?? ""); }, [renaming, active, names]);
+  // Set once Enter succeeded or Escape cancelled, so the following blur does nothing.
+  const settled = useRef(false);
+  useEffect(() => { if (renaming) { setValue(names[active]?.name ?? ""); settled.current = false; } }, [renaming, active, names]);
+  /** Enter and blur commit the typed name; Escape is the only cancel. */
+  const commit = () => { if (!settled.current && onRename(value)) settled.current = true; };
   const onKey = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter") { event.preventDefault(); onRename(value); }
-    else if (event.key === "Escape") { event.preventDefault(); onRenameDone(); }
+    if (event.key === "Enter") { event.preventDefault(); commit(); }
+    else if (event.key === "Escape") { event.preventDefault(); settled.current = true; onRenameDone(); }
   };
   return (
     <div className="sheet-tabs" role="tablist" aria-label="Sheets">
       {names.map((sheet, i) => (i === active && renaming ? (
         <input key={i} className="sheet-formula-input" aria-label="Sheet name" autoFocus value={value}
-          onChange={(e) => setValue(e.target.value)} onKeyDown={onKey} onBlur={onRenameDone} maxLength={31} />
+          onChange={(e) => setValue(e.target.value)} onKeyDown={onKey} onBlur={commit} maxLength={31} />
       ) : (
         <button key={i} type="button" role="tab" aria-selected={i === active} className="sheet-tab" onClick={() => onSelect(i)}>
           {sheet.name}{sheet.hidden ? " (hidden)" : ""}
@@ -80,7 +85,7 @@ export function SpreadsheetView(props: SpreadsheetViewProps) {
   const storeFile = useAppStore((s) => s.fileFor(props.rel));
   const file = props.file ?? storeFile;
   return (
-    <EncryptedOfficeGate file={file}>
+    <EncryptedOfficeGate file={file} limit={XLSX_OPEN_LIMIT}>
       <SpreadsheetViewBody {...props} />
     </EncryptedOfficeGate>
   );
@@ -104,7 +109,10 @@ function SpreadsheetViewBody({ rel, file: givenFile, editable: editableProp = fa
   const session = opened?.session ?? null;
   const [position, setPosition] = useState(0);
   const [cursor, setCursor] = useState<GridCursor | null>(null);
-  const [bar, setBar] = useState<string | null>(null);
+  const [bar, setBarState] = useState<string | null>(null);
+  // The typed formula-bar text; a ref so Enter or Escape followed by blur acts once.
+  const barRef = useRef<string | null>(null);
+  const setBar = (value: string | null) => { barRef.current = value; setBarState(value); };
   const [renaming, setRenaming] = useState(false);
   const [indexIssue, setIndexIssue] = useState<string | null>(null);
   const [, setIndexed] = useState(0);
@@ -148,10 +156,12 @@ function SpreadsheetViewBody({ rel, file: givenFile, editable: editableProp = fa
   };
 
   const selected = cursor && index ? view(cursor.row, cursor.col) : null;
+  /** Enter and blur commit the typed text; Escape is the only cancel. */
   const commitBar = () => {
-    if (bar === null || !cursor || !part) return;
-    editor.setCell(part, cursor.row, cursor.col, bar);
+    const value = barRef.current;
     setBar(null);
+    if (value === null || !cursor || !part) return;
+    editor.setCell(part, cursor.row, cursor.col, value);
   };
   const names = useMemo(() => sheets.map((s) => ({ name: s.name, hidden: s.state !== "visible" })), [sheets]);
 
@@ -216,7 +226,7 @@ function SpreadsheetViewBody({ rel, file: givenFile, editable: editableProp = fa
             if (e.key === "Enter") { e.preventDefault(); commitBar(); }
             else if (e.key === "Escape") { e.preventDefault(); setBar(null); }
           }}
-          onBlur={() => setBar(null)}
+          onBlur={commitBar}
         />
       </div>
       {!part && <div className="editor-empty">This is a {sheet?.kind ?? "sheet"} part. Mesa shows worksheets only.</div>}
@@ -247,7 +257,11 @@ function SpreadsheetViewBody({ rel, file: givenFile, editable: editableProp = fa
         active={Math.min(position, Math.max(0, sheets.length - 1))}
         onSelect={(i) => { setPosition(i); setCursor(null); setBar(null); setRenaming(false); }}
         renaming={renaming && editor.editing}
-        onRename={(name) => { if (editor.rename(position, name)) setRenaming(false); }}
+        onRename={(name) => {
+          if (!editor.rename(position, name)) return false;
+          setRenaming(false);
+          return true;
+        }}
         onRenameDone={() => setRenaming(false)}
       />
     </div>

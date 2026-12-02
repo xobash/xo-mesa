@@ -235,6 +235,26 @@ impl<T> Registry<T> {
         Ok(id)
     }
 
+    /// Insert, then keep the entry only while `owner` is still live. A window
+    /// destroyed before the insert has already been revoked, so the entry is
+    /// taken back and dropped off the calling thread.
+    fn insert_if_live(
+        &self,
+        owner: &str,
+        value: T,
+        is_live: impl FnOnce() -> bool,
+    ) -> Result<u32, String>
+    where
+        T: Send + 'static,
+    {
+        let id = self.insert(owner, value)?;
+        if is_live() {
+            return Ok(id);
+        }
+        drop_off_thread(self.remove(id, owner)?.into_iter().collect());
+        Err("the window that asked for this watcher has closed".into())
+    }
+
     /// Unknown ids are a no-op; another window's watcher is refused.
     fn remove(&self, id: u32, owner: &str) -> Result<Option<T>, String> {
         let mut entries = self
@@ -329,7 +349,11 @@ pub fn vault_watch(
         },
     )?;
 
-    state.inner.insert(window.label(), debouncer)
+    // A window destroyed while the watcher started was revoked already.
+    state.inner.insert_if_live(window.label(), debouncer, || {
+        use tauri::Manager;
+        app.get_webview_window(window.label()).is_some()
+    })
 }
 
 /// Stop a watcher started by `vault_watch` in the same window. Idempotent: an

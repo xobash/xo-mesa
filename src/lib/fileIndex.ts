@@ -1,4 +1,5 @@
 import type { VaultFile } from "../types";
+import { linkKey } from "./fsnames";
 
 /** Identity-keyed file lookup. Rebuilds only when the store replaces `files`. */
 export function createFileIndex() {
@@ -24,6 +25,24 @@ export function relPathsOf(files: readonly VaultFile[]): string[] {
     relPathLists.set(files, list);
   }
   return list;
+}
+
+const foldedIndexes = new WeakMap<readonly VaultFile[], Map<string, VaultFile>>();
+/** The listed file whose relPath equals `rel` ignoring case and Unicode
+ *  normalization (`linkKey`); the first listed wins. Cached by array identity.
+ *  A case- or normalization-insensitive volume answers every such spelling
+ *  with the listed file. */
+export function foldedFileFor(files: readonly VaultFile[], rel: string): VaultFile | undefined {
+  let index = foldedIndexes.get(files);
+  if (!index) {
+    index = new Map();
+    for (const file of files) {
+      const key = linkKey(file.relPath);
+      if (!index.has(key)) index.set(key, file);
+    }
+    foldedIndexes.set(files, index);
+  }
+  return index.get(linkKey(rel));
 }
 
 /** Linear scans of one relPath list before a folder set costs less than more scans. */

@@ -185,3 +185,34 @@ it('opens Standard-encrypted files read-only', async () => {
   await vi.waitFor(() => expect(host.textContent).toMatch(/Standard encryption/));
   expect(button('Edit')).toBeUndefined();
 }, 30_000);
+
+it('refuses a file above the editor limit by its known size without reading it', async () => {
+  io.file = { ...io.file, size: 400 * 1024 * 1024 };
+  try {
+    const engine = fakeEngine(() => PLAIN);
+    await act(async () => root.render(<WordView rel="Secret.docx" editable mountSurface={engine.mount} />));
+    await vi.waitFor(() => expect(host.textContent).toContain('This Word file is larger than 64 MiB, so Mesa shows its details only.'));
+    // readDocumentBytes is the only caller that passes the path; the details view reads a bounded range.
+    expect(io.read).not.toHaveBeenCalledWith('/v/Secret.docx');
+    expect(engine.calls).not.toContain('mount');
+  } finally {
+    delete io.file.size;
+  }
+});
+
+it('keeps an open document when its file later grows past the editor limit', async () => {
+  io.read.mockResolvedValue(PLAIN);
+  io.file = { ...io.file, size: PLAIN.length };
+  try {
+    const engine = fakeEngine(() => PLAIN);
+    await act(async () => root.render(<WordView rel="Secret.docx" editable mountSurface={engine.mount} />));
+    await vi.waitFor(() => expect(engine.calls).toContain('mount'));
+    // A save or an outside change made the file larger than the open limit.
+    io.file = { ...io.file, size: 400 * 1024 * 1024 };
+    await act(async () => root.render(<WordView rel="Secret.docx" editable mountSurface={engine.mount} />));
+    expect(host.textContent).not.toContain('larger than 64 MiB');
+    expect(engine.calls).not.toContain('destroy');
+  } finally {
+    delete io.file.size;
+  }
+});

@@ -6,7 +6,8 @@ import { dominantLineBreak, type LineBreak } from "./lineEndings";
  * A row that nobody edited keeps its exact source text (quoting, spacing and
  * line break). Only a row whose cells changed is written again, with RFC 4180
  * quoting. A quote opens a quoted field only at the start of a field, as in
- * RFC 4180; any other quote is literal text.
+ * RFC 4180; any other quote is literal text. A leading byte-order mark is
+ * not part of the first field: it is kept as `prefix` and written back first.
  */
 
 /** Line break that ends a row: `""` only for a last row with no final break. */
@@ -19,6 +20,8 @@ export type TableRow =
 
 export interface DelimitedTable {
   readonly source: string;
+  /** A leading U+FEFF, or "". Rows start after it. */
+  readonly prefix: string;
   readonly delimiter: string;
   readonly rows: readonly TableRow[];
   /** Widest row, in cells. */
@@ -36,7 +39,13 @@ interface RecordEnd {
   fields: number;
 }
 
+const BOM = "\uFEFF";
 const QUOTE = 34;
+
+/** Where the first row starts: after a leading byte-order mark. */
+function firstRowStart(source: string): number {
+  return source.startsWith(BOM) ? BOM.length : 0;
+}
 const CR = 13;
 const LF = 10;
 
@@ -99,7 +108,8 @@ export function scanDelimited(source: string, delimiter: string): DelimitedTable
   const rows: TableRow[] = [];
   const breaks: LineBreak[] = [];
   let columns = 0;
-  let start = 0;
+  let start = firstRowStart(source);
+  const prefix = source.slice(0, start);
   while (start < source.length) {
     const record = scanRecord(source, start, code, null);
     rows.push({ start, end: record.end, eol: record.eol });
@@ -107,7 +117,7 @@ export function scanDelimited(source: string, delimiter: string): DelimitedTable
     if (record.fields > columns) columns = record.fields;
     start = record.next;
   }
-  return { source, delimiter, rows, columns, eol: dominantLineBreak(breaks) };
+  return { source, prefix, delimiter, rows, columns, eol: dominantLineBreak(breaks) };
 }
 
 /** Decoded cells of one row. */
@@ -144,7 +154,7 @@ export function serializeTable(table: DelimitedTable): string {
     const row = table.rows[i];
     parts[i] = rowText(table, row) + row.eol;
   }
-  return parts.join("");
+  return table.prefix + parts.join("");
 }
 
 function withRows(table: DelimitedTable, rows: TableRow[], columns = table.columns): DelimitedTable {
@@ -252,7 +262,7 @@ const DETECT_MAX_ROWS = 20;
  *  first row has one field). Quoted fields are respected. */
 function consistentRows(sample: string, complete: boolean, delimiter: string): number {
   const code = delimiter.charCodeAt(0);
-  let start = 0;
+  let start = firstRowStart(sample);
   let width = 0;
   let matches = 0;
   for (let row = 0; row < DETECT_MAX_ROWS && start < sample.length; row++) {

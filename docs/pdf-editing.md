@@ -274,6 +274,12 @@ editable — pdf-lib only regenerates the appearance of fields an edit changes,
 so filling an ASCII field in a form that holds Cyrillic elsewhere works
 normally.
 
+A PDF whose form-field tree (`/AcroForm /Fields` and `/Kids`) takes more
+than 100,000 visits to walk, because branches are shared many times or loop,
+is refused with a plain reason before any form listing, fill or save: pdf-lib
+walks that tree recursively and repeats the work for every shared branch. A
+form that only lists a field twice still opens.
+
 ## Page Moves Preserve the Rest of the Document
 
 Moving or reordering pages re-attaches the existing page objects inside the

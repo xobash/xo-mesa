@@ -328,3 +328,13 @@ fn revoked_watchers_drop_off_the_calling_thread() {
     }
     drop_off_thread(Vec::<Probe>::new());
 }
+
+/// A watcher whose window was destroyed while it started is never kept.
+#[test]
+fn a_watcher_for_a_window_that_is_gone_is_not_kept() {
+    let registry = Registry::default();
+    assert!(registry.insert_if_live("doc-2", 7, || false).is_err());
+    assert!(registry.remove_owner("doc-2").is_empty());
+    let id = registry.insert_if_live("main", 8, || true).unwrap();
+    assert_eq!(registry.remove(id, "main").unwrap(), Some(8));
+}

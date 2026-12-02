@@ -11,7 +11,7 @@ vi.mock('../lib/textRevisionHistory', async original => ({ ...await original<obj
 it('retains failed drafts independently and retries their exact disk baselines', async () => {
   const files = ['a', 'b'].map(name => ({ path: `/vault/${name}.md`, relPath: `${name}.md`, name, ext: 'md', isMarkdown: true }));
   const state = createStore(() => ({ ...useAppStore.getInitialState(), vaultPath: '/vault', files, notes: {}, contentCache: {}, fileFor: (rel: string) => files.find(f => f.relPath === rel) }));
-  const controller = createPersistenceController({ get: state.getState, set: state.setState, getGeneration: () => 0, refreshMissingExternalFiles: async () => { } });
+  const controller = createPersistenceController({ get: state.getState, set: state.setState, getGeneration: () => 0, refreshMissingExternalFiles: async () => { }, vanishedFromDisk: async () => false, removeExternalFiles: () => {} });
   io.write.mockRejectedValueOnce(Error('locked')).mockResolvedValue(undefined);
   await controller.saveTextMutation(files[0], 'draft a', 'disk a');
   await controller.saveTextMutation(files[1], 'draft b', 'disk b');
@@ -38,7 +38,7 @@ it('retains a held draft and does not publish a delayed confirmation into a new 
   const file = { path: '/vault/a.md', relPath: 'a.md', name: 'a', ext: 'md', isMarkdown: true };
   const state = createStore(() => ({ ...useAppStore.getInitialState(), vaultPath: '/vault', files: [file], content: 'local text', fileFor: () => file }));
   let generation = 0;
-  const controller = createPersistenceController({ get: state.getState, set: state.setState, getGeneration: () => generation, refreshMissingExternalFiles: async () => {} });
+  const controller = createPersistenceController({ get: state.getState, set: state.setState, getGeneration: () => generation, refreshMissingExternalFiles: async () => {}, vanishedFromDisk: async () => false, removeExternalFiles: () => {} });
   io.write.mockRejectedValueOnce(Error('locked'));
   await controller.saveTextMutation(file, 'local text', 'disk text');
   vi.mocked(confirmAction).mockClear();
@@ -57,7 +57,7 @@ it('retains a held draft and does not publish a delayed confirmation into a new 
 it('confirmed disk-copy recovery retains invalid UTF-8 as read-only', async () => {
   const file = { path: '/vault/a.md', relPath: 'a.md', name: 'a', ext: 'md', isMarkdown: true };
   const state = createStore(() => ({ ...useAppStore.getInitialState(), vaultPath: '/vault', files: [file], activePath: 'a.md', content: 'draft', fileFor: () => file }));
-  const controller = createPersistenceController({ get: state.getState, set: state.setState, getGeneration: () => 1, refreshMissingExternalFiles: async () => {} });
+  const controller = createPersistenceController({ get: state.getState, set: state.setState, getGeneration: () => 1, refreshMissingExternalFiles: async () => {}, vanishedFromDisk: async () => false, removeExternalFiles: () => {} });
   io.write.mockRejectedValueOnce(Error('changed')); await controller.saveTextMutation(file, 'draft', 'original');
   io.disk.mockResolvedValue('caf\uFFFD'); io.valid.mockResolvedValue(false);
   vi.mocked(confirmAction).mockResolvedValueOnce(true);
@@ -66,4 +66,73 @@ it('confirmed disk-copy recovery retains invalid UTF-8 as read-only', async () =
   expect(state.getState().activeContentState).toBe('invalid-encoding');
   expect(controller.textSaves.isDirty(file.path)).toBe(false);
   io.valid.mockResolvedValue(true);
+});
+
+/** A dirty note whose file was deleted outside Mesa; the watcher kept its entry. `disk` models the vault. */
+async function goneTargetFixture() {
+  const file = { path: '/vault/x.md', relPath: 'x.md', name: 'x', ext: 'md', isMarkdown: true };
+  const disk = new Map<string, string>();
+  const state = createStore(() => ({ ...useAppStore.getInitialState(), vaultPath: '/vault', files: [file], activePath: 'x.md', openTabs: ['x.md'],
+    content: 'local text', contentCache: { 'x.md': 'local text' }, notes: {}, fileFor: (rel: string) => state.getState().files.find(f => f.relPath === rel) }));
+  const removed: string[][] = [];
+  const controller = createPersistenceController({ get: state.getState, set: state.setState, getGeneration: () => 0, refreshMissingExternalFiles: async () => {},
+    vanishedFromDisk: async (path: string) => !disk.has(path),
+    removeExternalFiles: (rels: ReadonlySet<string>) => { removed.push([...rels]); state.setState({ files: state.getState().files.filter(f => !rels.has(f.relPath)) }); } });
+  // The verified write: null expects a missing target; text expects exactly those bytes.
+  io.write.mockReset().mockImplementation(async (target: typeof file, content: string, expected?: string | null) => {
+    if (expected === null ? disk.has(target.path) : expected !== undefined && disk.get(target.path) !== expected) throw new Error('bytes changed');
+    disk.set(target.path, content);
+  });
+  await controller.saveTextMutation(file, 'local text', 'disk text');
+  expect(controller.textSaves.isDirty(file.path)).toBe(true);
+  await expect(controller.textSaves.flushAll()).rejects.toThrow('bytes changed');
+  vi.mocked(confirmAction).mockReset();
+  return { file, disk, state, controller, removed };
+}
+
+it('re-creates a note deleted outside Mesa from its unsaved text after confirmation, then saves normally', async () => {
+  const f = await goneTargetFixture();
+  vi.mocked(confirmAction).mockResolvedValueOnce(true);
+  await f.controller.actions.retryTextSaveIssue(f.file.path);
+  expect(vi.mocked(confirmAction).mock.calls[0][0]).toContain('deleted or renamed outside Mesa');
+  expect(io.write).toHaveBeenLastCalledWith(f.file, 'local text', null);
+  expect(f.disk.get(f.file.path)).toBe('local text');
+  expect(f.controller.textSaves.isDirty(f.file.path)).toBe(false);
+  expect(f.state.getState().textSaveIssues).toEqual({});
+  await expect(f.controller.textSaves.flushAll()).resolves.toBeUndefined();
+  // The next edit uses the re-created text as its baseline.
+  await f.controller.saveTextMutation(f.file, 'more text', 'local text');
+  expect(f.disk.get(f.file.path)).toBe('more text');
+});
+
+it('never replaces a file that reappeared before the confirmed re-create, and keeps the unsaved text', async () => {
+  const f = await goneTargetFixture();
+  vi.mocked(confirmAction).mockImplementationOnce(async () => { f.disk.set(f.file.path, 'newer text from elsewhere'); return true; });
+  await f.controller.actions.retryTextSaveIssue(f.file.path);
+  expect(io.write).toHaveBeenLastCalledWith(f.file, 'local text', null);
+  expect(f.disk.get(f.file.path)).toBe('newer text from elsewhere');
+  expect(f.controller.textSaves.isDirty(f.file.path)).toBe(true);
+  expect(Object.keys(f.state.getState().textSaveIssues)).toEqual([f.file.path]);
+});
+
+it('cancelling the re-create keeps the unsaved text and writes nothing', async () => {
+  const f = await goneTargetFixture();
+  io.write.mockClear();
+  vi.mocked(confirmAction).mockResolvedValueOnce(false);
+  await f.controller.actions.retryTextSaveIssue(f.file.path);
+  expect(io.write).not.toHaveBeenCalled();
+  expect(f.controller.textSaves.isDirty(f.file.path)).toBe(true);
+});
+
+it('offers to discard the unsaved text of a note deleted outside Mesa instead of loading a disk copy that does not exist', async () => {
+  const f = await goneTargetFixture();
+  vi.mocked(confirmAction).mockResolvedValueOnce(true);
+  await f.controller.actions.useDiskTextForSaveIssue(f.file.path);
+  expect(vi.mocked(confirmAction).mock.calls[0][0]).toContain('deleted or renamed outside Mesa');
+  expect(f.controller.textSaves.isDirty(f.file.path)).toBe(false);
+  expect(f.state.getState().textSaveIssues).toEqual({});
+  expect(f.removed).toEqual([['x.md']]);
+  expect(f.state.getState().files).toEqual([]);
+  expect(f.disk.has(f.file.path)).toBe(false);
+  await expect(f.controller.textSaves.flushAll()).resolves.toBeUndefined();
 });

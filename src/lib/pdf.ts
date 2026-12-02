@@ -9,6 +9,11 @@ import {
   PDFCheckBox,
   PDFDropdown,
   PDFRadioGroup,
+  PDFArray,
+  PDFDict,
+  PDFName,
+  PDFRef,
+  type PDFObject,
 } from "pdf-lib";
 
 export interface RGB {
@@ -67,8 +72,40 @@ export interface FormField {
 import { sanitizePdfBytes, hasPdfEofMarker } from "./pdfBytes";
 import { removeGlyphsInBox, discardUnreachablePdfObjects } from "./pdfContentEdit";
 
+/** Most form-field visits Mesa accepts; pdf-lib visits each one on list and save. */
+const MAX_FORM_VISITS = 100_000;
+
+/**
+ * pdf-lib walks /AcroForm /Fields and /Kids recursively with no visited set,
+ * so shared or looping kids multiply its work without bound. Count the same
+ * visits iteratively first and refuse a tree whose walk passes the cap. A
+ * field that is merely listed twice stays readable.
+ */
+function assertFormTreeBounded(doc: PDFDocument): void {
+  const acroForm = doc.catalog.lookup(PDFName.of("AcroForm"));
+  const fields = acroForm instanceof PDFDict ? acroForm.lookup(PDFName.of("Fields")) : undefined;
+  if (!(fields instanceof PDFArray)) return;
+  const refuse = (): never => {
+    throw new Error("This PDF's form fields are malformed (they repeat or nest without end), so Mesa cannot read or edit them.");
+  };
+  // Every queued entry is a visit to come, so the queue shares the budget.
+  if (fields.size() > MAX_FORM_VISITS) refuse();
+  const todo: PDFObject[] = fields.asArray().slice();
+  for (let visits = 0; todo.length > 0; visits++) {
+    const entry = todo.pop()!;
+    const node = entry instanceof PDFRef ? doc.context.lookup(entry) : entry;
+    if (!(node instanceof PDFDict)) continue;
+    const kids = node.lookup(PDFName.of("Kids"));
+    if (!(kids instanceof PDFArray)) continue;
+    if (visits + todo.length + kids.size() > MAX_FORM_VISITS) refuse();
+    for (const kid of kids.asArray()) todo.push(kid);
+  }
+}
+
 async function load(bytes: Uint8Array): Promise<PDFDocument> {
-  return PDFDocument.load(sanitizePdfBytes(bytes), { ignoreEncryption: true });
+  const doc = await PDFDocument.load(sanitizePdfBytes(bytes), { ignoreEncryption: true });
+  assertFormTreeBounded(doc);
+  return doc;
 }
 
 /** Reject encrypted documents before every mutating transform; pdf-lib cannot decrypt them. */

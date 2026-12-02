@@ -1,9 +1,10 @@
 import type { StoreApi } from "zustand";
-import { exists, stat } from "@tauri-apps/plugin-fs";
+import { exists, readDir, stat } from "@tauri-apps/plugin-fs";
 import type { ActivityOp } from "../lib/activity";
 import { forEachConcurrent } from "../lib/concurrency";
+import { parseEvents } from "../lib/daily";
 import { forkContentCache } from "../lib/documentWorkingSet";
-import { relPathsOf } from "../lib/fileIndex";
+import { foldedFileFor, relPathsOf } from "../lib/fileIndex";
 import { singleNoteMeta } from "../lib/graph";
 import { STARTUP_TEXT_READ_CONCURRENCY } from "../lib/startupTextCache";
 import { MAX_TEXT_CACHE_FILE_BYTES } from "../lib/textCachePlan";
@@ -18,6 +19,7 @@ import {
   toVaultFile,
   type VaultWatchEvent
 } from "../lib/vault";
+import { joinPath } from "../lib/vaultPaths";
 import type { VaultFile } from "../types";
 import type { AppState, UnreadableTextReason } from "../storeTypes";
 import { readVaultBytes } from "../lib/vaultByteRead";
@@ -26,10 +28,88 @@ export type VaultPort = { get: () => AppState; set: StoreApi<AppState>["setState
 export const CALENDAR_FILE = "calendar.json";
 export const fileOrder = new Intl.Collator(undefined).compare;
 
+/**
+ * Disk text for documents without unsaved edits: the cache, the active editor
+ * and calendar events follow it. A dirty document keeps its buffer and save
+ * baseline, so its verified save detects the newer disk text.
+ */
+export function cleanDiskTextUpdate(
+  state: AppState,
+  texts: Iterable<readonly [string, string]>,
+  isDirty: (path: string) => boolean
+): Partial<AppState> {
+  const next: Partial<AppState> = {};
+  let cache: AppState["contentCache"] | undefined;
+  for (const [rel, text] of texts) {
+    const file = state.fileFor(rel);
+    if (file && isDirty(file.path)) continue;
+    cache ??= forkContentCache(state.contentCache);
+    cache[rel] = text;
+    if (state.activePath === rel) next.content = text;
+    if (rel === CALENDAR_FILE) next.calendarEvents = parseEvents(text);
+  }
+  if (cache) next.contentCache = cache;
+  return next;
+}
+
+/**
+ * Unreadable-text reasons after entries are added, removed or moved, with the
+ * Diagnostics totals recounted from them. Empty when nothing changes.
+ */
+export function unreadableReasonsUpdate(
+  reasons: AppState["unreadableTextReasons"],
+  change: {
+    add?: Record<string, UnreadableTextReason>;
+    remove?: Iterable<string>;
+    move?: Iterable<readonly [string, string]>;
+  }
+): Partial<AppState> {
+  let next: AppState["unreadableTextReasons"] | null = null;
+  const edit = () => (next ??= { ...reasons });
+  for (const [from, to] of change.move ?? []) {
+    const reason = reasons[from];
+    if (reason === undefined) continue;
+    delete edit()[from];
+    edit()[to] = reason;
+  }
+  for (const rel of change.remove ?? []) {
+    if (Object.prototype.hasOwnProperty.call(next ?? reasons, rel)) delete edit()[rel];
+  }
+  for (const [rel, reason] of Object.entries(change.add ?? {})) edit()[rel] = reason;
+  if (!next) return {};
+  const all = Object.values(next);
+  return {
+    unreadableTextReasons: next,
+    unindexedTextFiles: all.length,
+    skippedTextFiles: all.filter((reason) => reason === "skipped").length,
+    failedTextFiles: all.filter((reason) => reason === "failed").length,
+  };
+}
+
 /** Catalogue maintenance for files that change outside Mesa: registration,
  *  bounded watcher reads, debounced refresh and batched removal. */
 export function createExternalFiles({ get, set }: VaultPort) {
   let externalRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * The listed file that `rel` is another spelling of (case, Unicode form),
+   * or undefined when `rel` names its own entry. On a case-sensitive volume a
+   * folder can list both spellings as two files; one folder listing per
+   * differing path segment tells them apart. A folder that cannot be listed
+   * counts as one entry.
+   */
+  async function listedSpellingOf(root: string, rel: string, listed: VaultFile): Promise<VaultFile | undefined> {
+    const mine = rel.split("/");
+    const theirs = listed.relPath.split("/");
+    if (mine.length !== theirs.length) return listed;
+    for (let depth = 0; depth < mine.length; depth++) {
+      if (mine[depth] === theirs[depth]) continue;
+      const dir = mine.slice(0, depth).join("/");
+      const names = await folderEntryNames(dir ? joinPath(root, dir) : root);
+      if (names?.has(mine[depth]) && names.has(theirs[depth])) return undefined;
+    }
+    return listed;
+  }
+
   async function registerExternalFile(
     rel: string,
     isCurrent: () => boolean = () => true,
@@ -37,6 +117,21 @@ export function createExternalFiles({ get, set }: VaultPort) {
   ): Promise<void> {
     const root = get().vaultPath;
     if (!root || get().fileFor(rel) || !isCurrent()) return;
+    // Another spelling of a listed file (case, Unicode form) is that file.
+    // No folded match means no listing and no extra turn before the read.
+    const folded = foldedFileFor(get().files, rel);
+    if (folded && await listedSpellingOf(root, rel, folded)) return;
+    await registerDistinctFile(root, rel, isCurrent, allowMissing);
+  }
+
+  /** Register `rel`, already known not to be another spelling of a listed file. */
+  async function registerDistinctFile(
+    root: string,
+    rel: string,
+    isCurrent: () => boolean,
+    allowMissing: boolean
+  ): Promise<void> {
+    if (get().vaultPath !== root || get().fileFor(rel) || !isCurrent()) return;
     // One definition of what belongs in a vault, shared with scanVault's walk.
     if (!isIndexableVaultRelPath(rel)) return;
     const file = toVaultFile(root, rel);
@@ -46,7 +141,11 @@ export function createExternalFiles({ get, set }: VaultPort) {
       // stays catalogue-only until a watcher change or an open reads it.
       const read = await readWatchedText(file);
       if (!allowMissing && !read.ok && !read.tooLarge) return;
-      if (get().fileFor(rel) || !isCurrent()) return; // lost a race — already added
+      // Lost a race: `rel` or another spelling of it was added meanwhile.
+      // Without a folded match nothing awaits between this check and `set`.
+      if (get().fileFor(rel) || !isCurrent()) return;
+      const twin = foldedFileFor(get().files, rel);
+      if (twin && (await listedSpellingOf(root, rel, twin) || get().fileFor(rel) || !isCurrent())) return;
       const content = read.ok ? read.text : "";
       set({
         files: [...get().files, file].sort((a, b) =>
@@ -72,7 +171,11 @@ export function createExternalFiles({ get, set }: VaultPort) {
         /* stat unavailable — name-based sorting still works */
         if (!allowMissing) return;
       }
-      if (get().fileFor(rel) || !isCurrent()) return; // lost a race
+      // Lost a race: `rel` or another spelling of it was added meanwhile.
+      // Without a folded match nothing awaits between this check and `set`.
+      if (get().fileFor(rel) || !isCurrent()) return;
+      const twin = foldedFileFor(get().files, rel);
+      if (twin && (await listedSpellingOf(root, rel, twin) || get().fileFor(rel) || !isCurrent())) return;
       set({
         files: [...get().files, file].sort((a, b) =>
           fileOrder(a.relPath, b.relPath)
@@ -98,8 +201,11 @@ export function createExternalFiles({ get, set }: VaultPort) {
       return "";
     }
     if (get().fileFor(rel)) return rel;
+    const folded = foldedFileFor(get().files, rel);
+    const listed = folded && await listedSpellingOf(root, rel, folded);
+    if (listed) return isCurrent() && get().fileFor(listed.relPath) ? listed.relPath : "";
     if (!isIndexableVaultRelPath(rel)) return "";
-    await registerExternalFile(rel, isCurrent, op === "create" || op === "write");
+    await registerDistinctFile(root, rel, isCurrent, op === "create" || op === "write");
     return isCurrent() && get().fileFor(rel) ? rel : "";
   }
 
@@ -227,17 +333,19 @@ export function createExternalFiles({ get, set }: VaultPort) {
     }
   }
 
+  /** Exact entry names of one vault folder, or null when it cannot be listed. */
+  async function folderEntryNames(dir: string): Promise<Set<string> | null> {
+    if (dir.startsWith(DEMO_ROOT)) return null;
+    try {
+      return new Set((await readDir(dir)).map((entry) => entry.name));
+    } catch {
+      return null;
+    }
+  }
+
   // Catalogue-only text files: merge their reasons and recount the totals.
   function unreadableUpdate(added: Record<string, UnreadableTextReason>): Partial<AppState> {
-    if (!Object.keys(added).length) return {};
-    const unreadableTextReasons = { ...get().unreadableTextReasons, ...added };
-    const reasons = Object.values(unreadableTextReasons);
-    return {
-      unreadableTextReasons,
-      unindexedTextFiles: reasons.length,
-      skippedTextFiles: reasons.filter((reason) => reason === "skipped").length,
-      failedTextFiles: reasons.filter((reason) => reason === "failed").length,
-    };
+    return unreadableReasonsUpdate(get().unreadableTextReasons, { add: added });
   }
 
   // Remove externally deleted files from all relevant state maps in one commit.
@@ -273,12 +381,13 @@ export function createExternalFiles({ get, set }: VaultPort) {
       activePath,
       ...(wasActive ? { content: "" } : {}),
       ...(rels.has(CALENDAR_FILE) ? { calendarEvents: [] } : {}),
+      ...unreadableReasonsUpdate(get().unreadableTextReasons, { remove: rels }),
     });
   }
 
   return {
     registerExternalFile, resolveActivityPath, refreshMissingExternalFiles, rescanAsEvents,
-    scheduleExternalRefresh, readWatchedText, vanishedFromDisk, removeExternalFiles,
+    scheduleExternalRefresh, readWatchedText, vanishedFromDisk, folderEntryNames, removeExternalFiles,
     cancelScheduledRefresh() { clearTimeout(externalRefreshTimer); },
   };
 }

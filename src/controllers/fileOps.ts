@@ -13,7 +13,7 @@ import {
 } from "../lib/vault";
 import type { VaultFile } from "../types";
 
-import type { VaultPort } from "./vaultExternalFiles";
+import { unreadableReasonsUpdate, type VaultPort } from "./vaultExternalFiles";
 import type { AppState } from "../storeTypes";
 
 interface Dependencies extends VaultPort {
@@ -456,6 +456,7 @@ export function createFileOpsController({
           content,
           docSplit,
           ...(isFolder ? { emptyFolders: get().emptyFolders.filter((f) => f !== relPath && !f.startsWith(prefix)) } : {}),
+          ...unreadableReasonsUpdate(get().unreadableTextReasons, { remove: removed }),
           status: `Moved ${isFolder ? "folder" : "file"} ${relPath} to Mesa recovery storage`,
         });
         if (active && contentCache[active] === undefined) void get().selectFile(active);

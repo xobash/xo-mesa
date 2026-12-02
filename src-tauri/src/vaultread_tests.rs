@@ -425,7 +425,7 @@ fn duplicate_rels_each_get_their_own_slot() {
 
 thread_local! {
     /// Paths this test thread treats as online-only cloud placeholders.
-    /// `path_is_not_downloaded` is Windows-only, so tests fake its answer.
+    /// A cloud provider sets the real flags, so tests fake the answer.
     static ONLINE_ONLY: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 

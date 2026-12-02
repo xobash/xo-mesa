@@ -185,3 +185,25 @@ fn windows_shell_names_match_the_frontend_twin() {
     assert!(native.iter().all(|name| is_windows_shell_artifact(name)));
     assert!(!is_windows_shell_artifact("desktop.ini2"));
 }
+
+#[test]
+fn dataless_cloud_files_are_recognised_from_bsd_flags() {
+    // iCloud Drive "Optimise Mac Storage": name present, data in the cloud.
+    assert!(flags_are_dataless(SF_DATALESS));
+    assert!(flags_are_dataless(SF_DATALESS | 0x8000)); // with UF_HIDDEN
+                                                       // Ordinary, hidden, immutable or compressed files are on this device.
+    for flags in [0, 0x8000, 0x2, 0x20] {
+        assert!(!flags_are_dataless(flags), "{flags:#x}");
+    }
+}
+
+#[test]
+fn a_local_file_is_never_reported_online_only() {
+    let dir = std::env::temp_dir().join(format!("mesa-dataless-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("note.md");
+    std::fs::write(&file, b"local").unwrap();
+    assert!(!path_is_not_downloaded(&file));
+    assert!(!path_is_not_downloaded(&dir.join("missing.md")));
+    std::fs::remove_dir_all(dir).unwrap();
+}

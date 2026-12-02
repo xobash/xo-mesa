@@ -1,7 +1,7 @@
-// Windows filesystem policy shared by vault reads, saves, recovery and sync.
+// Filesystem policy shared by vault reads, saves, recovery and sync.
 // The classifiers and the retry policy are pure, so every platform tests them;
-// only the thin handle queries are Windows-only. Classifiers that only
-// Windows code calls carry a per-item `allow(dead_code)` off Windows.
+// only the thin handle and flag queries are platform-specific. Classifiers
+// that only one platform calls carry a per-item `allow(dead_code)` elsewhere.
 
 use std::io;
 use std::time::Duration;
@@ -120,8 +120,7 @@ pub fn is_not_downloaded(attributes: u32) -> bool {
 /// download the whole vault, and leaving it out of the manifest could look like
 /// a deletion to a peer. The scan reports it instead, and sync stops before it
 /// plans any change.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub const NOT_DOWNLOADED_SYNC_ERROR: &str = "file is online-only (not downloaded from cloud storage); make this folder available offline (OneDrive: Always keep on this device), then sync again";
+pub const NOT_DOWNLOADED_SYNC_ERROR: &str = "file is online-only (not downloaded from cloud storage); make this folder available offline (OneDrive: Always keep on this device; iCloud Drive: Keep Downloaded), then sync again";
 
 /// Attributes for `path` without opening it, so a cloud file is not recalled.
 #[cfg(windows)]
@@ -134,14 +133,31 @@ pub fn path_attributes(path: &std::path::Path) -> Option<u32> {
     (attributes != INVALID_FILE_ATTRIBUTES).then_some(attributes)
 }
 
-/// True when `path` is a cloud file whose data is not on this device.
-/// Always false off Windows.
+/// `SF_DATALESS` (macOS `sys/stat.h`): the file's data is not on the device
+/// (iCloud Drive with Optimise Mac Storage, File Provider placeholders).
+/// Reading `st_flags` does not download it; opening the file does.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const SF_DATALESS: u32 = 0x4000_0000;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn flags_are_dataless(flags: u32) -> bool {
+    flags & SF_DATALESS != 0
+}
+
+/// True when `path` is a cloud file whose data is not on this device:
+/// Windows recall attributes, macOS `SF_DATALESS`. Never follows a final
+/// link and never opens the file. Always false on other platforms.
 pub fn path_is_not_downloaded(path: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
         path_attributes(path).is_some_and(is_not_downloaded)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        std::fs::symlink_metadata(path).is_ok_and(|meta| flags_are_dataless(meta.st_flags()))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = path;
         false

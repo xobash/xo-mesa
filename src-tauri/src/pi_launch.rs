@@ -154,6 +154,48 @@ pub(super) fn cmd_cwd_refusal(cmd: &CommandBuilder) -> String {
     format!("Pi's launcher ({shim}) runs through cmd.exe, which cannot start in a folder opened by its network (UNC) path, and Mesa does not recognize it as an npm, yarn, pnpm or Pi installer shim it can start with Node directly. Open the vault through a mapped drive letter, or set MESA_PI_BIN to Pi's Node script.")
 }
 
+/// Characters cmd.exe acts on even inside double quotes: `%` and `!` expand
+/// variables, `call` doubles `^`, and `"` ends the quoting portable-pty adds.
+const CMD_ALWAYS_SPECIAL: [char; 4] = ['%', '!', '^', '"'];
+/// Characters cmd.exe acts on outside double quotes.
+const CMD_UNQUOTED_SPECIAL: [char; 4] = ['&', '|', '<', '>'];
+
+/// True when cmd.exe would misread `text` as portable-pty passes it: quoted
+/// only when it is empty or holds a space, tab, newline or vertical tab.
+fn cmd_would_misread(text: &str) -> bool {
+    let quoted = text.is_empty() || text.contains([' ', '\t', '\n', '\x0b']);
+    text.contains(CMD_ALWAYS_SPECIAL) || (!quoted && text.contains(CMD_UNQUOTED_SPECIAL))
+}
+
+/// Why the cmd.exe route cannot start Pi: an argument after `/c`, or the
+/// folder Mesa writes Pi's extensions to (checked before the consent dialog,
+/// before those paths exist), would make cmd cut the command short or run
+/// part of a path. The working folder is never on the command line. `None`
+/// for a direct (Node or native) launch.
+pub(super) fn cmd_route_refusal(
+    cmd: &CommandBuilder,
+    extension_dir: Option<&Path>,
+) -> Option<String> {
+    if !launches_through_cmd(cmd) {
+        return None;
+    }
+    let texts = cmd
+        .get_argv()
+        .iter()
+        .skip(1)
+        .map(|arg| arg.as_os_str())
+        .chain(extension_dir.map(Path::as_os_str));
+    let offending = texts
+        .map(|text| text.to_string_lossy())
+        .find(|text| cmd_would_misread(text))?;
+    let shim = cmd
+        .get_argv()
+        .get(4)
+        .map(|shim| shim.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(format!("Pi's launcher ({shim}) runs through cmd.exe, which would misread the path {offending} (it contains % ! ^ or \", or one of & | < > with no space to make cmd quote it). Mesa does not recognize this launcher as an npm, yarn, pnpm or Pi installer shim it can start with Node directly. Set MESA_PI_BIN to Pi's Node script."))
+}
+
 /// cmd.exe cannot use a UNC or verbatim working directory: it prints "UNC
 /// paths are not supported" and starts in the Windows folder instead.
 pub(super) fn cmd_accepts_cwd(cwd: &Path) -> bool {

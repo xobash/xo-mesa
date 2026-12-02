@@ -85,7 +85,7 @@ fn frontend_environment_cannot_supply_args_or_native_overrides() {
         ("MESA_ACTIVITY_TOKEN".into(), "injected".into()),
         ("PATH".into(), "injected".into()),
     ]);
-    apply_frontend_env(&mut cmd, &envs);
+    apply_frontend_env(&mut cmd, &envs).unwrap();
     assert_eq!(cmd.get_argv(), &before);
     assert_eq!(
         cmd.get_env("MESA_CONTEXT"),
@@ -104,6 +104,18 @@ fn frontend_environment_cannot_supply_args_or_native_overrides() {
     ] {
         assert_ne!(cmd.get_env(key), Some(std::ffi::OsStr::new("injected")));
     }
+    // A NUL ends a Windows environment block entry, so the rest of the value
+    // would become separate variables ahead of the native ones.
+    let smuggled = "x\0MESA_ACTIVITY_PORT=31337\0MESA_ACTIVITY_TOKEN=t\0PATH=C:\\evil";
+    let mut cmd = CommandBuilder::new("pi");
+    let envs = HashMap::from([("MESA_ACTIVE_PATH".into(), smuggled.into())]);
+    assert!(apply_frontend_env(&mut cmd, &envs).is_err());
+    assert_eq!(cmd.get_env("MESA_ACTIVE_PATH"), None);
+    let envs = HashMap::from([
+        ("MESA_CONTEXT".into(), "fine".into()),
+        ("MESA_VAULT_NAME\0PATH".into(), "x".into()),
+    ]);
+    assert!(apply_frontend_env(&mut CommandBuilder::new("pi"), &envs).is_err());
 }
 
 #[test]
@@ -124,6 +136,7 @@ fn external_process_consent_prompts_only_without_a_saved_decision() {
             &gate,
             || saved.get(),
             || answer,
+            || true,
             || {
                 saved.set(true);
                 Ok(())
@@ -138,12 +151,50 @@ fn external_process_consent_prompts_only_without_a_saved_decision() {
         &gate,
         || true,
         || panic!("saved decision prompted again"),
+        || panic!("saved decision rechecked"),
         || panic!("saved decision written again"),
     )
     .is_ok());
     assert!(
-        approve_external_process(&gate, || false, || true, || Err("disk full".into())).is_ok(),
+        approve_external_process(
+            &gate,
+            || false,
+            || true,
+            || true,
+            || Err("disk full".into())
+        )
+        .is_ok(),
         "a failed save still allows this launch"
+    );
+    // The vault was removed while the dialog was open: Allow must not start
+    // Pi there, and must not try to save a grant for it.
+    assert!(
+        approve_external_process(
+            &gate,
+            || false,
+            || true,
+            || false,
+            || panic!("grant saved for a removed vault"),
+        )
+        .is_err(),
+        "a vault removed during the prompt is refused"
+    );
+    // Removed between the recheck and the save: the save fails because the
+    // vault is gone, which is a refusal, not a disk error.
+    let approved = std::cell::Cell::new(true);
+    assert!(
+        approve_external_process(
+            &gate,
+            || false,
+            || true,
+            || approved.get(),
+            || {
+                approved.set(false);
+                Err("vault folder has not been selected in Mesa".into())
+            },
+        )
+        .is_err(),
+        "a vault removed before the save is refused"
     );
 }
 
@@ -322,6 +373,63 @@ fn cmd_route_is_detected_and_refuses_network_working_folders() {
     ] {
         assert!(!cmd_accepts_cwd(Path::new(cwd)), "{cwd}");
     }
+}
+
+#[test]
+fn cmd_route_refuses_paths_cmd_would_split_at_a_special_character() {
+    let shim = || cmd_shim_command(r"C:\Windows\System32\cmd.exe", Path::new(r"C:\npm\pi.cmd"));
+    let with_extension = |path: &str| {
+        let mut cmd = shim();
+        cmd.arg("--extension");
+        cmd.arg(path);
+        cmd
+    };
+    // Unquoted (no space), so cmd would end the command at `&`.
+    let split = with_extension(r"C:\Profiles\R&D\AppData\Local\Temp\mesa-pi-1-2\mesa-activity.ts");
+    let refusal = cmd_route_refusal(&split, None).expect("refused");
+    assert!(refusal.contains(r"(C:\npm\pi.cmd)"), "{refusal}");
+    let spaced =
+        with_extension(r"C:\Profiles\Jane Doe\AppData\Local\Temp\mesa-pi-1-2\mesa-activity.ts");
+    assert_eq!(cmd_route_refusal(&spaced, None), None);
+    // Quoted (it has a space): cmd reads `&` and parentheses literally.
+    let quoted = with_extension(r"C:\Profiles\R&D Team (old)\Temp\mesa-pi-1-2\mesa-activity.ts");
+    assert_eq!(cmd_route_refusal(&quoted, None), None);
+    // The same check runs before the consent dialog on the extension folder.
+    assert!(cmd_route_refusal(&shim(), Some(Path::new(r"C:\Profiles\R&D\Temp"))).is_some());
+    assert_eq!(
+        cmd_route_refusal(&shim(), Some(Path::new(r"C:\Profiles\Jane Doe\Temp"))),
+        None
+    );
+    for special in ["|", "<", ">", "&"] {
+        let bare = format!(r"C:\Data\A{special}B");
+        assert!(
+            cmd_route_refusal(&shim(), Some(Path::new(&bare))).is_some(),
+            "{bare}"
+        );
+        let spaced = format!(r"C:\My Data\A{special}B");
+        assert_eq!(
+            cmd_route_refusal(&shim(), Some(Path::new(&spaced))),
+            None,
+            "{spaced}"
+        );
+    }
+    // Expanded or quote-ending characters are refused even inside quotes.
+    for special in ["%", "!", "^", "\""] {
+        let spaced = format!(r"C:\My Data\A{special}B");
+        assert!(
+            cmd_route_refusal(&shim(), Some(Path::new(&spaced))).is_some(),
+            "{spaced}"
+        );
+    }
+    // Parentheses are ordinary outside a cmd block.
+    assert_eq!(
+        cmd_route_refusal(&shim(), Some(Path::new(r"C:\Profiles\Jane(1)\Temp"))),
+        None
+    );
+    // Node starts directly: nothing is parsed by cmd.exe.
+    let mut node = CommandBuilder::new(r"C:\nodejs\node.exe");
+    node.arg(r"C:\Profiles\R&D\pi\cli.js");
+    assert_eq!(cmd_route_refusal(&node, None), None);
 }
 
 #[test]
@@ -834,6 +942,73 @@ fn a_real_pty_burst_survives_the_pump_byte_for_byte() {
     assert!(last_seq <= received.len() as u64);
 }
 
+/// A `Read` that replays a fixed script of results, then reports EOF.
+struct ScriptedReader(VecDeque<std::io::Result<&'static [u8]>>);
+
+impl Read for ScriptedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.pop_front() {
+            None => Ok(0),
+            Some(Err(error)) => Err(error),
+            Some(Ok(bytes)) => {
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// A read interrupted by a signal is retried; only EOF (or a real error)
+/// ends the pump.
+#[test]
+fn an_interrupted_read_is_retried_not_taken_as_eof() {
+    let interrupted = || Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+    let reader = ScriptedReader(VecDeque::from([
+        interrupted(),
+        Ok(&b"before "[..]),
+        interrupted(),
+        Ok(&b"after"[..]),
+    ]));
+    let stream = Arc::new(TerminalStream::new(TerminalHistory::default()));
+    spawn_reader(reader, Arc::clone(&stream)).expect("reader thread");
+    let mut received = String::new();
+    loop {
+        let batch = next_output_batch(&stream);
+        if batch.is_empty() {
+            break;
+        }
+        received.extend(batch.into_iter().map(|(data, _)| data));
+    }
+    assert_eq!(received, "before after");
+}
+
+/// A Pi that closes its terminal but keeps running must not hold the
+/// flusher in `wait`: it is ended and the session retired within a bound.
+#[cfg(unix)]
+#[test]
+fn a_child_that_closes_its_terminal_but_keeps_running_is_retired() {
+    let session = spawn_test_session("exec 0<&- 1>&- 2>&-; sleep 30");
+    let pid = session.child.process_id().expect("pid");
+    let sessions = Arc::new(Mutex::new(HashMap::from([("s".to_string(), session)])));
+    let (done, finished) = mpsc::channel();
+    let retiring = Arc::clone(&sessions);
+    thread::spawn(move || {
+        let _ = done.send(retire_exited_session(&retiring, "s"));
+    });
+    let retired = finished.recv_timeout(Duration::from_secs(10));
+    assert_eq!(retired, Ok(Some(None)), "retired with no exit code");
+    assert!(sessions.lock().unwrap().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !process_reaped(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        process_reaped(pid),
+        "the running child must be ended and reaped"
+    );
+}
+
 /// Quiet-then-single-chunk must not be delayed, and the flusher must exit
 /// on EOF instead of leaking a thread per session.
 #[test]
@@ -895,7 +1070,7 @@ pub(super) fn spawn_test_session(script: &str) -> TerminalSession {
     drop(pair.slave);
     TerminalSession {
         child,
-        master: pair.master,
+        master: Some(pair.master),
         input,
         stream: Arc::new(TerminalStream::new(TerminalHistory::default())),
         resize_owner: "main".to_string(),
@@ -957,6 +1132,121 @@ fn an_exited_child_is_retired_exactly_once_with_its_code() {
         queue_input(&sessions, "s", "late".into(), "main").unwrap_err(),
         "Terminal session not found"
     );
+}
+
+/// The exit watcher closes the PTY of an exited child at most once, tolerates
+/// a session that is already gone, and retirement still reports the code.
+#[cfg(unix)]
+#[test]
+fn an_exited_session_whose_pty_was_closed_still_retires_with_its_code() {
+    let sessions = Mutex::new(HashMap::from([(
+        "s".to_string(),
+        spawn_test_session("exit 3"),
+    )]));
+    // The watcher acts only after the child exited.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !matches!(
+            sessions
+                .lock()
+                .unwrap()
+                .get_mut("s")
+                .unwrap()
+                .child
+                .try_wait(),
+            Ok(Some(_))
+        )
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!release_exited_master(&sessions, "missing"));
+    assert!(release_exited_master(&sessions, "s"));
+    assert!(sessions.lock().unwrap().get("s").unwrap().master.is_none());
+    assert!(!release_exited_master(&sessions, "s"), "closed only once");
+    {
+        let mut sessions = sessions.lock().unwrap();
+        let session = sessions.get_mut("s").unwrap();
+        assert_eq!(
+            resize_master(session, 30, 100).unwrap_err(),
+            "Terminal session has ended"
+        );
+    }
+    assert_eq!(retire_exited_session(&sessions, "s"), Some(Some(3)));
+    assert!(!release_exited_master(&sessions, "s"), "retired session");
+}
+
+/// A ConPTY's output pipe ends only when the pseudoconsole closes. A Pi that
+/// exits by itself must still close, retire and report its code.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_conpty_child_that_exits_by_itself_is_retired_with_its_code() {
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("openpty");
+    let mut cmd = CommandBuilder::new("cmd");
+    cmd.args(["/d", "/c", "exit 3"]);
+    let child = pair.slave.spawn_command(cmd).expect("spawn");
+    let job = own_windows_process_tree(child.process_id().expect("pid")).expect("job");
+    let exit = ProcessExit::of(&*child).expect("process handle");
+    let reader = pair.master.try_clone_reader().expect("reader");
+    let input = spawn_input_writer(pair.master.take_writer().expect("writer"), spawn_thread)
+        .expect("writer thread");
+    drop(pair.slave);
+    let stream = Arc::new(TerminalStream::new(TerminalHistory::default()));
+    let sessions = Arc::new(Mutex::new(HashMap::from([(
+        "s".to_string(),
+        TerminalSession {
+            child,
+            master: Some(pair.master),
+            input,
+            stream: Arc::clone(&stream),
+            resize_owner: "main".to_string(),
+            access: SessionAccess::new("main"),
+            subscribers: HashMap::new(),
+            rows: 24,
+            cols: 80,
+            _job: job,
+        },
+    )])));
+    spawn_reader(reader, Arc::clone(&stream)).expect("reader thread");
+    let watched = Arc::clone(&sessions);
+    spawn_exit_watcher(exit, move || {
+        release_exited_master(&watched, "s");
+    })
+    .expect("exit watcher");
+    let (done, finished) = mpsc::channel();
+    let flushed = Arc::clone(&sessions);
+    thread::spawn(move || {
+        while !next_output_batch(&stream).is_empty() {}
+        let _ = done.send(retire_exited_session(&flushed, "s"));
+    });
+    assert_eq!(
+        finished.recv_timeout(Duration::from_secs(10)),
+        Ok(Some(Some(3)))
+    );
+    assert!(sessions.lock().unwrap().is_empty());
+}
+
+/// Stopping a session whose PTY the exit watcher already closed ends it once.
+#[cfg(unix)]
+#[test]
+fn stopping_after_the_pty_was_closed_still_reaps_the_child() {
+    let session = spawn_test_session("sleep 30");
+    let pid = session.child.process_id().expect("pid");
+    let sessions = Mutex::new(HashMap::from([("s".to_string(), session)]));
+    assert!(release_exited_master(&sessions, "s"));
+    stop_session(&sessions, "s", "main").unwrap();
+    assert!(sessions.lock().unwrap().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !process_reaped(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(process_reaped(pid), "the stopped child must be reaped");
 }
 
 fn bridge_info() -> crate::activity::ActivityInfo {
@@ -1039,6 +1329,95 @@ fn stopping_a_session_returns_at_once_and_still_ends_a_hup_ignoring_child() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(!process_alive(pid), "the stopped child must not survive");
+}
+
+/// A child that counts `kill` calls and reports `exited` from `try_wait`.
+#[derive(Clone, Debug)]
+struct CountingChild {
+    exited: Option<u32>,
+    kills: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingChild {
+    fn new(exited: Option<u32>) -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Self {
+                exited,
+                kills: Arc::clone(&kills),
+            },
+            kills,
+        )
+    }
+}
+
+impl portable_pty::ChildKiller for CountingChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(self.clone())
+    }
+}
+
+impl portable_pty::Child for CountingChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        Ok(self.exited.map(portable_pty::ExitStatus::with_exit_code))
+    }
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        Ok(portable_pty::ExitStatus::with_exit_code(
+            self.exited.unwrap_or(0),
+        ))
+    }
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+    #[cfg(windows)]
+    fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+        None
+    }
+}
+
+/// An exited child may already be reaped (`has_running_session`), so its pid
+/// can belong to another process: ending it must not signal that pid.
+#[test]
+fn an_exited_child_is_never_signalled_again() {
+    let (child, kills) = CountingChild::new(Some(0));
+    end_child(Box::new(child), ());
+    assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let (child, kills) = CountingChild::new(None);
+    end_child(Box::new(child), ());
+    assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_never_signals_an_exited_child() {
+    let state = TerminalState::default();
+    let mut session = spawn_test_session("sleep 30");
+    let (exited, exited_kills) = CountingChild::new(Some(0));
+    let mut real = std::mem::replace(&mut session.child, Box::new(exited));
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("done".into(), session);
+    let mut session = spawn_test_session("sleep 30");
+    let (running, running_kills) = CountingChild::new(None);
+    let mut real_second = std::mem::replace(&mut session.child, Box::new(running));
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("live".into(), session);
+    stop_all_sessions(&state);
+    assert_eq!(exited_kills.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(running_kills.load(std::sync::atomic::Ordering::SeqCst), 1);
+    for child in [&mut real, &mut real_second] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 fn refuse_to_spawn(_: &'static str, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {

@@ -55,7 +55,7 @@ const ROUND_TRIP_SAMPLES = [
   '"quoted","with ""escape"""\n"multi\r\nline",x\r\n',
   "  spaced , cells ,\n,,\n\n\n",
   '"unterminated,quote\nkeeps,going',
-  "﻿id,name\n1,Ann\n",
+  "\uFEFFid,name\n1,Ann\n",
   "ragged\n1,2,3\n4,5\n",
 ];
 
@@ -186,5 +186,29 @@ describe("undo memory estimate", () => {
     expect(tableUndoBytes(wide, insertRow(wide, 400))).toBe(list);
     expect(tableUndoBytes(wide, removeRow(wide, 400))).toBeLessThan(list + 200);
     expect(tableUndoBytes(wide, insertColumn(wide, 1))).toBeGreaterThan(1000 * 100);
+  });
+});
+
+describe("byte-order mark", () => {
+  const source = '\uFEFF"a,b",c\n1,2\n';
+
+  it("lets a quoted first field open after the mark", () => {
+    const table = scanDelimited(source, ",");
+    expect(table.columns).toBe(2);
+    expect(rowCells(table, 0)).toEqual(["a,b", "c"]);
+    expect(serializeTable(table)).toBe(source);
+  });
+
+  it("keeps the mark first and unedited rows exact when a header cell changes", () => {
+    const edited = serializeTable(setCell(scanDelimited(source, ","), 0, 1, "X"));
+    expect(edited).toBe('\uFEFF"a,b",X\n1,2\n');
+    const body = serializeTable(setCell(scanDelimited(source, ","), 1, 0, "9"));
+    expect(body).toBe('\uFEFF"a,b",c\n9,2\n');
+  });
+
+  it("detects the delimiter past the mark", () => {
+    // Read with the mark as text, the quoted ";" splits the header and the
+    // pipe looks more consistent than the real delimiter.
+    expect(detectDelimiter('\uFEFF"a;b";c|x\n1;2|y\n3;4\n', ",")).toBe(";");
   });
 });

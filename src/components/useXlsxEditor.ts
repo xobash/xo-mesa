@@ -3,7 +3,7 @@ import { markMesaPerf } from "../lib/mesaPerf";
 import { getStore } from "../store";
 import { confirmAction } from "../lib/confirmAction";
 import { DocumentChangedOnDiskError } from "../lib/documentBytesSave";
-import { useOfficeByteSource } from "./officeByteSource";
+import { useOfficeByteSource, type OfficeOpenLimit } from "./officeByteSource";
 import { duplicateRelPath } from "../lib/fsnames";
 import { pdfBytesEqual } from "../lib/pdfBytes";
 import { writeVaultBinaryFile } from "../lib/vault";
@@ -19,6 +19,9 @@ import { SAVE_WAIT, useSaveLock } from "./useSaveLock";
 
 /** Larger workbooks open in the file details view instead. */
 const XLSX_OPEN_LIMIT_BYTES = 64 * 1024 * 1024;
+const XLSX_TOO_LARGE = `it is larger than ${XLSX_OPEN_LIMIT_BYTES / 1024 / 1024} MiB`;
+/** Larger workbooks show their details only, refused before the first read. */
+export const XLSX_OPEN_LIMIT: OfficeOpenLimit = { maxBytes: XLSX_OPEN_LIMIT_BYTES, notice: `${XLSX_TOO_LARGE}.` };
 const HISTORY_LIMIT = 100;
 
 type XlsxLoad =
@@ -103,7 +106,7 @@ export function useXlsxEditor(file: VaultFile | undefined, onDirtyChange?: (dirt
           return;
         }
       }
-      if (bytes.length > XLSX_OPEN_LIMIT_BYTES) throw new Error(`it is larger than ${XLSX_OPEN_LIMIT_BYTES / 1024 / 1024} MiB`);
+      if (bytes.length > XLSX_OPEN_LIMIT_BYTES) throw new Error(XLSX_TOO_LARGE);
       await adopt(bytes);
       if (!first) setStatus("Reloaded: this workbook changed on disk.");
     }).catch((error: unknown) => {

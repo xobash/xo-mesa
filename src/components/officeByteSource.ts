@@ -89,3 +89,7 @@ export function encryptedSource(
     },
   };
 }
+
+/** An editor's open limit: a file whose catalog size is larger is refused with
+ *  `notice` before any read (`EncryptedOfficeGate`). */
+export interface OfficeOpenLimit { maxBytes: number; notice: string }

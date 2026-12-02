@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { zipSync } from "fflate";
+import { deflateSync, zipSync } from "fflate";
 import { inspectZipForImport, unzipForImport, ZIP_IMPORT_LIMITS } from "./zipCodec";
 
 function centralDirectory(names: Array<{ name: string; expanded?: number; symlink?: boolean }>): Uint8Array {
@@ -28,6 +28,69 @@ function centralDirectory(names: Array<{ name: string; expanded?: number; symlin
   view.setUint32(at + 16, 0, true);
   return out;
 }
+
+/** One real record plus `hidden` central records placed after the declared
+ *  directory and before the end record, each declaring `hiddenExpanded` bytes. */
+function hiddenRecordArchive(hidden: number, hiddenExpanded: number, end: { diskEntries?: number; zip64Locator?: boolean } = {}): Uint8Array {
+  const data = deflateSync(new Uint8Array(0));
+  const parts: Uint8Array[] = [];
+  const le = (value: number, width: number) => {
+    const out = new Uint8Array(width);
+    for (let i = 0; i < width; i++) out[i] = Math.floor(value / 2 ** (8 * i)) & 255;
+    return out;
+  };
+  const name = new TextEncoder().encode("a.txt");
+  parts.push(le(0x04034b50, 4), le(20, 2), le(0, 2), le(8, 2), le(0, 4), le(0, 4), le(data.length, 4), le(0, 4), le(name.length, 2), le(0, 2), name, data);
+  const directoryStart = parts.reduce((n, p) => n + p.length, 0);
+  const central = (entryName: string, expanded: number) => {
+    const bytes = new TextEncoder().encode(entryName);
+    return [le(0x02014b50, 4), le(20, 2), le(20, 2), le(0, 2), le(8, 2), le(0, 4), le(0, 4), le(data.length, 4), le(expanded, 4),
+      le(bytes.length, 2), le(0, 8), le(0, 4), le(0, 4), bytes];
+  };
+  const first = central("a.txt", 0);
+  parts.push(...first);
+  for (let i = 0; i < hidden; i++) parts.push(...central(`h/${i}`, hiddenExpanded));
+  if (end.zip64Locator) parts.push(le(0x07064b50, 4), le(0, 16));
+  const firstBytes = first.reduce((n, p) => n + p.length, 0);
+  parts.push(le(0x06054b50, 4), le(0, 4), le(end.diskEntries ?? hidden + 1, 2), le(1, 2), le(firstBytes, 4), le(directoryStart, 4), le(0, 2));
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const part of parts) { out.set(part, at); at += part.length; }
+  return out;
+}
+
+describe("ZIP import end record", () => {
+  it("refuses an end record whose two entry counts disagree", () => {
+    expect(() => inspectZipForImport(hiddenRecordArchive(20, 1000))).toThrow("ZIP central directory");
+  });
+
+  it("refuses records hidden between the declared directory and the end record", () => {
+    expect(() => inspectZipForImport(hiddenRecordArchive(20, 1000, { diskEntries: 1 }))).toThrow("does not end at its end record");
+  });
+
+  it("refuses a ZIP64 locator even when the end record has no sentinel fields", () => {
+    expect(() => inspectZipForImport(hiddenRecordArchive(0, 0, { diskEntries: 1, zip64Locator: true }))).toThrow("ZIP64");
+  });
+
+  it("accepts an ordinary archive with an archive comment", () => {
+    const archive = zipSync({ "notes/a.md": new TextEncoder().encode("hi") });
+    const comment = new TextEncoder().encode("archive comment");
+    const commented = new Uint8Array(archive.length + comment.length);
+    commented.set(archive);
+    commented.set(comment, archive.length);
+    new DataView(commented.buffer).setUint16(archive.length - 2, comment.length, true);
+    expect(inspectZipForImport(commented).map((entry) => entry.name)).toEqual(["notes/a.md"]);
+  });
+
+  it("decodes only planned names with their planned sizes", async () => {
+    const archive = hiddenRecordArchive(20, 1000);
+    const plan = [{ name: "a.txt", compressedBytes: deflateSync(new Uint8Array(0)).length, expandedBytes: 0 }];
+    const entries = await unzipForImport(archive, plan);
+    expect(Object.keys(entries)).toEqual(["a.txt"]);
+    const resized = await unzipForImport(archive, [{ ...plan[0], expandedBytes: 1 }]);
+    expect(Object.keys(resized)).toEqual([]);
+  });
+});
 
 describe("ZIP import preflight", () => {
   it("accepts bounded ordinary entries before decoding", () => {
@@ -58,8 +121,9 @@ describe("ZIP import preflight", () => {
 
   it("decodes a preflighted archive asynchronously", async () => {
     const archive = zipSync({ "notes/a.md": new TextEncoder().encode("safe import") });
-    expect(inspectZipForImport(archive)).toHaveLength(1);
-    await expect(unzipForImport(archive)).resolves.toMatchObject({
+    const plan = inspectZipForImport(archive);
+    expect(plan).toHaveLength(1);
+    await expect(unzipForImport(archive, plan)).resolves.toMatchObject({
       "notes/a.md": new TextEncoder().encode("safe import"),
     });
   });
@@ -68,7 +132,7 @@ describe("ZIP import preflight", () => {
     const controller = new AbortController();
     controller.abort();
     const archive = zipSync({ "notes/a.md": new TextEncoder().encode("safe import") });
-    await expect(unzipForImport(archive, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    await expect(unzipForImport(archive, inspectZipForImport(archive), controller.signal)).rejects.toMatchObject({ name: "AbortError" });
   });
 });
 
@@ -85,7 +149,7 @@ describe("ZIP entry name encoding", () => {
     expect(view.getUint16(central + 8, true) & 0x0800).toBe(0);
     const [entry] = inspectZipForImport(archive);
     expect(entry.name).toBe("café.md");
-    const entries = await unzipForImport(archive);
+    const entries = await unzipForImport(archive, [entry]);
     expect(Object.keys(entries)).toEqual([entry.name]);
   });
 

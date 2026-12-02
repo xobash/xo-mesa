@@ -126,6 +126,93 @@ impl Drop for WindowsJob {
     }
 }
 
+/// A duplicate of Pi's process handle for the exit watcher. It stays valid
+/// after the session reaps or drops its own child handle.
+#[cfg(target_os = "windows")]
+struct ProcessExit(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: as for `WindowsJob`: an opaque kernel handle with one owner, which
+// closes it exactly once in `Drop`.
+#[cfg(target_os = "windows")]
+unsafe impl Send for ProcessExit {}
+
+#[cfg(target_os = "windows")]
+impl ProcessExit {
+    fn of(child: &dyn portable_pty::Child) -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // `RawHandle` and `HANDLE` are both `*mut c_void`.
+        let source: HANDLE = child
+            .as_raw_handle()
+            .ok_or("PTY child has no Windows process handle")?;
+        let mut duplicate: HANDLE = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
+        // closing. `source` is the open process handle `child` owns and keeps
+        // open for this call; `duplicate` is a valid out pointer. The new
+        // handle has the same access (CreateProcess grants SYNCHRONIZE) and is
+        // not inheritable.
+        let duplicated = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                source,
+                GetCurrentProcess(),
+                &mut duplicate,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if duplicated == 0 || duplicate.is_null() {
+            return Err(format!(
+                "DuplicateHandle failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self(duplicate))
+    }
+
+    /// Block until the process exits; false if the wait itself failed.
+    fn wait(&self) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        // SAFETY: `self.0` is an open process handle owned by `self`.
+        unsafe { WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0 }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ProcessExit {
+    fn drop(&mut self) {
+        // SAFETY: built only from a successful duplicate owned alone by this
+        // value; `drop` runs once, so the handle is closed once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Wait on Pi's process (no polling) and run `on_exit` once it ends. The
+/// thread holds no sessions lock while it waits; Mesa's exit ends it.
+#[cfg(target_os = "windows")]
+fn spawn_exit_watcher(
+    process: ProcessExit,
+    on_exit: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("mesa-terminal-exit".to_string())
+        .spawn(move || {
+            if process.wait() {
+                on_exit();
+            } else {
+                eprintln!(
+                    "Mesa could not wait for Pi to exit: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        })
+        .map(drop)
+}
+
 #[derive(Default)]
 pub struct TerminalState {
     sessions: Mutex<HashMap<String, TerminalSession>>,
@@ -202,7 +289,8 @@ impl SessionAccess {
 
 struct TerminalSession {
     child: Box<dyn portable_pty::Child + Send>,
-    master: Box<dyn MasterPty + Send>,
+    /// `None` once the child exited and the exit watcher closed the PTY.
+    master: Option<Box<dyn MasterPty + Send>>,
     /// Ordered input queue drained by one writer thread, so a Pi that stops
     /// reading stdin can never block an IPC thread or the sessions lock.
     input: mpsc::SyncSender<Vec<u8>>,
@@ -238,14 +326,18 @@ fn session_id() -> Result<String, String> {
     Ok(format!("term-{id}"))
 }
 
-/// Prompts only when no saved decision exists. A failed save still allows this
-/// launch; Mesa asks again next time. Denial is never recorded.
+/// Prompts only when no saved decision exists. The vault must still be
+/// approved once the dialog closes (it may be removed while the dialog is
+/// open). A save that fails for any other reason still allows this launch;
+/// Mesa asks again next time. Denial is never recorded.
 fn approve_external_process(
     gate: &Mutex<()>,
     remembered: impl FnOnce() -> bool,
     confirm: impl FnOnce() -> bool,
+    still_approved: impl Fn() -> bool,
     remember: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    const REMOVED: &str = "Pi was not started: this vault was removed from Mesa";
     let _gate = gate
         .lock()
         .map_err(|_| "Pi permission state is unavailable")?;
@@ -255,7 +347,13 @@ fn approve_external_process(
     if !confirm() {
         return Err("Pi launch cancelled: external process access was not approved".into());
     }
+    if !still_approved() {
+        return Err(REMOVED.into());
+    }
     if let Err(error) = remember() {
+        if !still_approved() {
+            return Err(REMOVED.into());
+        }
         eprintln!("Mesa could not save the Pi permission: {error}");
     }
     Ok(())
@@ -268,6 +366,11 @@ struct TerminalExit {
     code: Option<u32>,
 }
 
+/// How long a child may take to exit after its terminal output ended, and
+/// how often it is checked meanwhile (bounded: at most 100 checks).
+const EXIT_GRACE_CHECKS: u32 = 100;
+const EXIT_GRACE_STEP: Duration = Duration::from_millis(10);
+
 /// Remove a session whose PTY reached EOF and reap its child. Returns the exit
 /// code when this call retired the session; `None` when `terminal_stop` (or an
 /// earlier call) already did, so exactly one exit is ever reported.
@@ -279,8 +382,47 @@ fn retire_exited_session(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(session_id)?;
+    Some(reap_or_end(session))
+}
+
+/// The child's exit code if it exits within the grace period. A child that
+/// keeps running with its terminal closed (or cannot be queried) is killed
+/// and reaped on a reaper thread instead and reports no code.
+fn reap_or_end(session: TerminalSession) -> Option<u32> {
     let mut child = session.child;
-    Some(child.wait().ok().map(|status| status.exit_code()))
+    for check in 0..EXIT_GRACE_CHECKS {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.exit_code()),
+            Ok(None) if check + 1 < EXIT_GRACE_CHECKS => thread::sleep(EXIT_GRACE_STEP),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let rest = (session.master, session._job);
+    #[cfg(not(target_os = "windows"))]
+    let rest = session.master;
+    end_child_in_background(child, rest, spawn_thread);
+    None
+}
+
+/// Drop the PTY master of a session whose child has exited. A Windows ConPTY
+/// output pipe reaches EOF only once the pseudoconsole closes, so this lets
+/// the reader end and the flusher retire the session and report the exit.
+/// Tolerates a session already stopped or retired; the master is dropped
+/// outside the sessions lock because closing a pseudoconsole can block.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn release_exited_master(
+    sessions: &Mutex<HashMap<String, TerminalSession>>,
+    session_id: &str,
+) -> bool {
+    let master = sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_mut(session_id)
+        .and_then(|session| session.master.take());
+    let released = master.is_some();
+    drop(master);
+    released
 }
 
 /// Emit coalesced output batches for one PTY session, then report its exit.
@@ -354,7 +496,19 @@ fn apply_bridge(
     Ok(())
 }
 
-fn apply_frontend_env(cmd: &mut CommandBuilder, envs: &HashMap<String, String>) {
+/// Copies the named renderer context fields. A NUL in any key or value is
+/// refused before anything is applied: it ends a Windows environment block
+/// entry, so the rest would become variables that override native ones.
+fn apply_frontend_env(
+    cmd: &mut CommandBuilder,
+    envs: &HashMap<String, String>,
+) -> Result<(), String> {
+    if envs
+        .iter()
+        .any(|(key, value)| key.contains('\0') || value.contains('\0'))
+    {
+        return Err("Pi was not started: Mesa's context for Pi contains a NUL character".into());
+    }
     for (key, value) in envs {
         if matches!(
             key.as_str(),
@@ -372,6 +526,7 @@ fn apply_frontend_env(cmd: &mut CommandBuilder, envs: &HashMap<String, String>) 
             cmd.env(key, value);
         }
     }
+    Ok(())
 }
 
 // The parameter list is the IPC contract with the frontend's `terminal_start`
@@ -397,10 +552,16 @@ pub async fn terminal_start(
     if launches_through_cmd(&cmd) && !cmd_accepts_cwd(&cwd) {
         return Err(cmd_cwd_refusal(&cmd));
     }
+    // Pi's extensions are written under the temp folder; check it before
+    // asking, and the real arguments once they are known.
+    if let Some(refusal) = cmd_route_refusal(&cmd, Some(&env::temp_dir())) {
+        return Err(refusal);
+    }
     static PROCESS_GATE: Mutex<()> = Mutex::new(());
     let approved_root = root.clone();
     let display_root = cwd.clone();
     let dialog_app = app.clone();
+    let requested_root = requested.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
         approve_external_process(
@@ -412,11 +573,15 @@ pub async fn terminal_start(
                 .kind(MessageDialogKind::Warning)
                 .buttons(MessageDialogButtons::OkCancelCustom("Allow Pi".into(), "Cancel".into()))
                 .blocking_show(),
+            || {
+                crate::vaultscope::require_approved(&dialog_app, &requested_root)
+                    .is_ok_and(|root| root == approved_root)
+            },
             || crate::vaultscope::remember_pi_process(&dialog_app, &approved_root),
         )
     }).await.map_err(|_| "Pi permission dialog failed")??;
     let id = session_id()?;
-    cmd.cwd(cwd);
+    cmd.cwd(&cwd);
     cmd.env("MESA_TERMINAL", "1");
     cmd.env("TERM", "xterm-256color");
     cmd.env("TERM_PROGRAM", "Mesa");
@@ -432,12 +597,15 @@ pub async fn terminal_start(
     let research = envs
         .get("MESA_DEEP_RESEARCH_RUN_ID")
         .filter(|id| !id.trim().is_empty());
-    apply_frontend_env(&mut cmd, &envs);
+    apply_frontend_env(&mut cmd, &envs)?;
     apply_bridge(
         &mut cmd,
         crate::activity::start_native(app.clone()),
         research.is_some(),
     )?;
+    if let Some(refusal) = cmd_route_refusal(&cmd, None) {
+        return Err(refusal);
+    }
 
     let rows = rows.unwrap_or(24).clamp(2, 500);
     let cols = cols.unwrap_or(80).clamp(2, 500);
@@ -458,6 +626,14 @@ pub async fn terminal_start(
         .and_then(own_windows_process_tree)
     {
         Ok(job) => job,
+        Err(error) => {
+            end_child_in_background(child, (), spawn_thread);
+            return Err(error);
+        }
+    };
+    #[cfg(target_os = "windows")]
+    let exit = match ProcessExit::of(&*child) {
+        Ok(exit) => exit,
         Err(error) => {
             end_child_in_background(child, (), spawn_thread);
             return Err(error);
@@ -499,7 +675,7 @@ pub async fn terminal_start(
             id.clone(),
             TerminalSession {
                 child,
-                master: pair.master,
+                master: Some(pair.master),
                 input,
                 stream: Arc::clone(&stream),
                 resize_owner: window.label().to_string(),
@@ -513,10 +689,19 @@ pub async fn terminal_start(
         );
     }
     // Start the pump only after the session is registered, so an immediate
-    // exit is still retired by the flusher. Without both threads the session
+    // exit is still retired by the flusher. Without these threads the session
     // could never report output or exit, so end it instead.
     let pumped = spawn_reader(reader, Arc::clone(&stream))
-        .and_then(|()| spawn_flusher(stream, app, id.clone()));
+        .and_then(|()| spawn_flusher(stream, app.clone(), id.clone()));
+    // ConPTY output ends only when the pseudoconsole closes, so on Windows
+    // the exit of Pi itself closes it.
+    #[cfg(target_os = "windows")]
+    let pumped = pumped.and_then(|()| {
+        let (app, id) = (app.clone(), id.clone());
+        spawn_exit_watcher(exit, move || {
+            release_exited_master(&app.state::<TerminalState>().sessions, &id);
+        })
+    });
     if let Err(error) = pumped {
         let removed = state
             .sessions
@@ -542,9 +727,12 @@ fn resize_master(session: &mut TerminalSession, rows: u16, cols: u16) -> Result<
     // Keep the history lock across the native resize so any TUI repaint bytes
     // the reader sees afterwards cannot enter history before this resize
     // marker. A detached xterm replays the exact historical grid timeline.
-    let mut history = session.stream.lock();
-    session
+    let master = session
         .master
+        .as_ref()
+        .ok_or("Terminal session has ended")?;
+    let mut history = session.stream.lock();
+    master
         .resize(PtySize {
             rows,
             cols,
@@ -879,9 +1067,17 @@ fn end_child_in_background<T: Send + 'static>(child: PtyChild, rest: T, spawn: S
 
 /// portable-pty's Unix `kill` sends SIGHUP, then SIGKILL after up to 200 ms.
 fn end_child<T>(mut child: PtyChild, rest: T) {
-    let _ = child.kill();
+    kill_unless_exited(&mut child);
     drop(rest);
     let _ = child.wait();
+}
+
+/// An exited child may already be reaped (`has_running_session` reaps), so
+/// its pid can belong to an unrelated process: signal only a running child.
+fn kill_unless_exited(child: &mut PtyChild) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+    }
 }
 
 /// Destroyed windows cannot retain grants through a reused label.
@@ -914,7 +1110,7 @@ pub fn stop_all_sessions(state: &TerminalState) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     for (_, mut session) in sessions.drain() {
-        let _ = session.child.kill();
+        kill_unless_exited(&mut session.child);
         // The process is already exiting. A non-blocking reap is useful when
         // the child stopped immediately, but shutdown must never wait for a
         // PTY backend or child process that fails to acknowledge termination.

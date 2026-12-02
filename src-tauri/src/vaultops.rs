@@ -46,7 +46,48 @@ fn create_directory(root: &Path, rel: &str) -> Result<(), String> {
     }
     Ok(())
 }
+/// Move `from` to `to` without replacing anything. The source must exist
+/// (no-follow) before any destination folder is created, and folders this
+/// call created are removed again, while empty, if the move fails.
 pub(crate) fn move_entry(root: &Path, from: &str, to: &str) -> Result<(), String> {
+    let source = sync_core::vault_join(root, from).ok_or("invalid source")?;
+    fs::symlink_metadata(&source).map_err(|e| format!("recovery source is unavailable: {e}"))?;
+    let created = missing_parents(root, to);
+    let moved = move_entry_unchecked(root, from, to);
+    if moved.is_err() {
+        remove_created_parents(root, &created);
+    }
+    moved
+}
+/// Parent folders of `to` that do not exist yet, outermost first.
+fn missing_parents(root: &Path, to: &str) -> Vec<String> {
+    let parts: Vec<_> = to.split('/').collect();
+    (1..parts.len())
+        .map(|depth| parts[..depth].join("/"))
+        .filter(|rel| {
+            fs::symlink_metadata(root.join(rel))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect()
+}
+/// Remove `created` folders innermost first; stop at the first that is not
+/// empty or cannot be removed.
+fn remove_created_parents(root: &Path, created: &[String]) {
+    for rel in created.iter().rev() {
+        #[cfg(unix)]
+        let removed = sync_core::RootedTarget::resolve_local(root, rel, false)
+            .and_then(|dir| dir.remove_empty_dir());
+        #[cfg(not(unix))]
+        let removed = match sync_core::vault_join_confined(root, rel) {
+            Some(path) => fs::remove_dir(path),
+            None => return,
+        };
+        if removed.is_err() {
+            return;
+        }
+    }
+}
+fn move_entry_unchecked(root: &Path, from: &str, to: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
         let from =
@@ -85,6 +126,14 @@ pub async fn vault_create_directory(app: tauri::AppHandle, path: String) -> Resu
     .await
     .map_err(|e| e.to_string())?
 }
+/// Move a visible entry to `.mesa-trash/<stamp>/<rel>`. Callers hold the write gate.
+fn move_to_recovery(root: &Path, rel: &str) -> Result<(), String> {
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    move_entry(root, rel, &format!(".mesa-trash/{stamp}/{rel}"))
+}
 #[tauri::command]
 pub async fn vault_move_to_recovery(
     app: tauri::AppHandle,
@@ -102,11 +151,7 @@ pub async fn vault_move_to_recovery(
         let _lock = vaultwrite::WRITE_LOCK
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let stamp = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos();
-        move_entry(&root, &rel, &format!(".mesa-trash/{stamp}/{rel}"))
+        move_to_recovery(&root, &rel)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -206,11 +251,11 @@ fn recover_artifact_limited(
     #[cfg(windows)]
     let _guard = sync_core::WindowsParentGuard::acquire(&path, false).map_err(|e| e.to_string())?;
     if let Some((target, label)) = details {
-        let target_path = path.with_file_name(target);
+        let parent = path.parent().ok_or("artifact has no parent")?;
+        let target_path =
+            path.with_file_name(crate::vaultscope::artifact_target_name(parent, target)?);
         if matches!(label, "backup" | "rescue") {
-            for entry in fs::read_dir(path.parent().ok_or("artifact has no parent")?)
-                .map_err(|e| e.to_string())?
-            {
+            for entry in fs::read_dir(parent).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 if entry
                     .file_name()

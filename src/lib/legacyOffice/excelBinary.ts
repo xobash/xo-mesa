@@ -42,6 +42,8 @@ export interface LegacyWorkbook {
 
 /** Most cells Mesa reads from one legacy workbook. */
 export const MAX_XLS_CELLS = 1_000_000;
+/** BIFF8 worksheets have 256 columns (A..IV). */
+const MAX_XLS_COLUMNS = 256;
 const MAX_SHEETS = 4096;
 const BOF = 0x0809;
 const EOF = 0x000a;
@@ -238,7 +240,11 @@ function cellFormat(g: Globals, xf: number): string {
   return g.formats.get(ifmt) ?? BUILTIN_NUMBER_FORMATS[ifmt] ?? "General";
 }
 
-function readSheet(stream: Uint8Array, g: Globals, offset: number, budget: { cells: number }): SheetReadState {
+/** Shared across sheets: `records` starts at the most records the stream can
+ *  hold, so sheets that overlap cannot make the reader walk it twice. */
+interface ReadBudget { cells: number; records: number }
+
+function readSheet(stream: Uint8Array, g: Globals, offset: number, budget: ReadBudget): SheetReadState {
   const state: SheetReadState = { cells: [], rows: 0, cols: 0, formulas: 0 };
   const first = recordAt(stream, offset);
   if (first.type !== BOF) malformed("a sheet does not start where the workbook says.");
@@ -249,6 +255,7 @@ function readSheet(stream: Uint8Array, g: Globals, offset: number, budget: { cel
     if (budget.cells >= MAX_XLS_CELLS) {
       throw new LegacyOfficeError("tooLarge", `This workbook has more than ${MAX_XLS_CELLS.toLocaleString("en-US")} cells, the most Mesa reads from an older Excel file.`);
     }
+    if (col >= MAX_XLS_COLUMNS) malformed("a cell lies past the last column.");
     budget.cells++;
     if (formula) state.formulas++;
     state.cells.push({ row, col, value, format: cellFormat(g, xf), formula });
@@ -256,6 +263,7 @@ function readSheet(stream: Uint8Array, g: Globals, offset: number, budget: { cel
     state.cols = Math.max(state.cols, col + 1);
   };
   for (let guard = 0; at < stream.length && depth > 0 && guard < stream.length; guard++) {
+    if (--budget.records < 0) malformed("its sheets overlap.");
     const rec = recordAt(stream, at);
     at = rec.next;
     const d = rec.data;
@@ -328,13 +336,16 @@ export function readExcelBinary(cfb: CompoundFile): LegacyWorkbook {
     malformed("it has no Workbook stream.");
   }
   const g = readGlobals(stream);
-  const budget = { cells: 0 };
+  const budget: ReadBudget = { cells: 0, records: Math.floor(stream.length / 4) };
   const sheets: LegacySheet[] = [];
   const skippedSheets: string[] = [];
+  const starts = new Set<number>();
   let formulaCells = 0;
   for (const s of g.sheets) {
     if (s.type !== 0) { skippedSheets.push(s.name); continue; }
     if (s.offset >= stream.length) malformed(`sheet ${s.name} starts past the end of the workbook.`);
+    if (starts.has(s.offset)) malformed("two sheets start at the same place.");
+    starts.add(s.offset);
     const read = readSheet(stream, g, s.offset, budget);
     formulaCells += read.formulas;
     sheets.push({ name: s.name, hidden: s.hidden, cells: read.cells, rowCount: read.rows, columnCount: read.cols });

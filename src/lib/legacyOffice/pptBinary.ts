@@ -99,9 +99,13 @@ interface PersistState {
   readonly docRef: number;
 }
 
+/** Each edit names its own persist directory; directories never overlap,
+ *  so all of them together hold at most a quarter as many words as bytes. */
 function readPersist(doc: Uint8Array, firstEdit: number): PersistState {
   const offsets = new Map<number, number>();
   const seen = new Set<number>();
+  const directories = new Set<number>();
+  let words = Math.floor(doc.length / 4);
   let edit = firstEdit;
   let docRef = -1;
   for (let n = 0; n < MAX_EDITS && edit !== 0; n++) {
@@ -113,7 +117,10 @@ function readPersist(doc: Uint8Array, firstEdit: number): PersistState {
       throw new LegacyOfficeError("encrypted", "This presentation is password-protected. Mesa cannot read encrypted presentations; remove the password in PowerPoint, then open it again.");
     }
     if (docRef < 0) docRef = u32(doc, user.body + 16);
-    const dir = recordAt(doc, u32(doc, user.body + 12));
+    const dirOffset = u32(doc, user.body + 12);
+    if (directories.has(dirOffset)) malformed("its edit history names one persist directory more than once.");
+    directories.add(dirOffset);
+    const dir = recordAt(doc, dirOffset);
     if (dir.type !== RT.persistDirectory) malformed("its persist directory is missing.");
     let at = dir.body;
     for (let guard = 0; at + 4 <= dir.end && guard < dir.end - dir.body; guard++) {
@@ -122,6 +129,8 @@ function readPersist(doc: Uint8Array, firstEdit: number): PersistState {
       const count = head >>> 20;
       at += 4;
       if (at + count * 4 > dir.end) malformed("its persist directory is cut off.");
+      words -= count + 1;
+      if (words < 0) malformed("its persist directories overlap.");
       for (let k = 0; k < count; k++) if (!offsets.has(first + k)) offsets.set(first + k, u32(doc, at + k * 4));
       at += count * 4;
     }
@@ -186,9 +195,9 @@ function containerTexts(b: Uint8Array, root: Rec, listTexts: readonly LegacyText
 function slideOf(texts: readonly LegacyTextBlock[], notes: readonly LegacyTextBlock[]): LegacySlideText {
   const titleBlock = texts.find((t) => t.type === 0 || t.type === 6);
   const body: string[] = [];
-  for (const t of texts) if (t !== titleBlock) body.push(...t.paragraphs);
+  for (const t of texts) if (t !== titleBlock) for (const p of t.paragraphs) body.push(p);
   const noteParagraphs: string[] = [];
-  for (const t of notes) noteParagraphs.push(...t.paragraphs);
+  for (const t of notes) for (const p of t.paragraphs) noteParagraphs.push(p);
   const trimEnd = (list: string[]) => { while (list.length > 0 && list[list.length - 1].trim() === "") list.pop(); return list; };
   return { title: titleBlock ? titleBlock.paragraphs.join(" ").replace(/\n/g, " ").trim() : "", body: trimEnd(body), notes: trimEnd(noteParagraphs) };
 }
@@ -230,14 +239,23 @@ export function readPowerPointBinary(cfb: CompoundFile): LegacyPresentation {
   }
   const notesById = new Map(notesList.map((n) => [n.slideId, n]));
   const slides: LegacySlideText[] = [];
+  // Each slide and notes container is read once; a repeat would re-walk it.
+  const walked = new Set<number>();
+  const walkOnce = (offset: number | undefined) => {
+    if (offset === undefined) return;
+    if (walked.has(offset)) malformed("two list entries name the same slide or notes page.");
+    walked.add(offset);
+  };
   for (const entry of slideList) {
     const offset = persist.offsets.get(entry.persistRef);
+    walkOnce(offset);
     const container = offset === undefined ? null : recordAt(doc, offset);
     const own = container && container.type === RT.slide ? containerTexts(doc, container, entry.texts) : { texts: entry.texts, notesId: 0 };
     const notesEntry = own.notesId ? notesById.get(own.notesId) : undefined;
     let notes: LegacyTextBlock[] = [];
     if (notesEntry) {
       const notesOffset = persist.offsets.get(notesEntry.persistRef);
+      walkOnce(notesOffset);
       const notesRec = notesOffset === undefined ? null : recordAt(doc, notesOffset);
       notes = notesRec && notesRec.type === RT.notes ? containerTexts(doc, notesRec, notesEntry.texts).texts : notesEntry.texts;
     }

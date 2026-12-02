@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { confirmAction } from "../lib/confirmAction";
 import { DocumentChangedOnDiskError } from "../lib/documentBytesSave";
-import { useOfficeByteSource } from "./officeByteSource";
+import { useOfficeByteSource, type OfficeOpenLimit } from "./officeByteSource";
 import { pdfBytesEqual } from "../lib/pdfBytes";
 import { openOoxmlPackage, type OoxmlPackage } from "../lib/ooxml/ooxmlPackage";
 import { describeWordPolicy, wordEditPolicy, type WordPolicyNotice } from "../lib/ooxml/wordCompose";
@@ -11,6 +11,11 @@ import { saveWordCopy, saveWordInPlace, type WordSaveOutcome } from "./wordDocum
 
 /** Larger files open in the details view only; the engine lays out every page in memory. */
 const WORD_OPEN_LIMIT_BYTES = 64 * 1024 * 1024;
+/** Larger Word files show their details only, refused before the first read. */
+export const WORD_OPEN_LIMIT: OfficeOpenLimit = {
+  maxBytes: WORD_OPEN_LIMIT_BYTES,
+  notice: `This Word file is larger than ${WORD_OPEN_LIMIT_BYTES / 1024 / 1024} MiB, so Mesa shows its details only.`,
+};
 
 type WordLoad =
   | { state: "loading" }
@@ -34,7 +39,7 @@ const loadWordSurface: WordSurfaceFactory = async (host, bytes, events) =>
 const EMPTY_FORMAT: WordFormatting = { bold: false, italic: false, underline: false, strike: false, alignment: null, inTable: false, canUndo: false, canRedo: false };
 
 function openWord(bytes: Uint8Array, generation: number): WordLoad {
-  if (bytes.length > WORD_OPEN_LIMIT_BYTES) return { state: "unsupported", message: `This Word file is larger than ${WORD_OPEN_LIMIT_BYTES / 1024 / 1024} MiB, so Mesa shows its details only.` };
+  if (bytes.length > WORD_OPEN_LIMIT_BYTES) return { state: "unsupported", message: WORD_OPEN_LIMIT.notice };
   try {
     const pkg = openOoxmlPackage(bytes);
     if (pkg.kind !== "wordprocessing") return { state: "unsupported", message: "This file is not a Word document inside, so Mesa shows its details only." };

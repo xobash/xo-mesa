@@ -93,6 +93,21 @@ it("keeps the BOM and CRLF bytes when a code or sniffed file is saved", async ()
   } finally { vi.unstubAllGlobals(); vi.resetModules(); }
 });
 
+it("re-creates a missing note with a missing-target expectation and never reads the target first", async () => {
+  vi.resetModules();
+  vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+  try {
+    const { writeNote } = await import("./vault");
+    invoke.mockReset();
+    invoke.mockResolvedValue(undefined);
+    await writeNote({ path: "/vault/gone/x.md", relPath: "gone/x.md", name: "x", ext: "md", isMarkdown: true }, "# Kept\n", null);
+    expect(invoke.mock.calls.some(call => call[0] === "vault_read_bytes")).toBe(false);
+    const [, candidate, options] = invoke.mock.calls.find(call => call[0] === "vault_write_atomic") as unknown as [string, Uint8Array, { headers: Record<string, string> }];
+    expect(candidate).toEqual(new TextEncoder().encode("# Kept\n"));
+    expect(options.headers["x-mesa-expected"]).toBe('{"kind":"missing"}');
+  } finally { vi.unstubAllGlobals(); vi.resetModules(); }
+});
+
 it("sniffs an unknown file from a bounded prefix, never the whole file", async () => {
   vi.resetModules();
   vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });

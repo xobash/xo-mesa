@@ -160,6 +160,8 @@ export const useAppStore = create<AppState>((set, get) => {
   const persistence = createPersistenceController({
     get, set, getGeneration: () => vault.generation,
     refreshMissingExternalFiles: (...args) => vault.refreshMissingExternalFiles(...args),
+    vanishedFromDisk: (path) => vault.vanishedFromDisk(path),
+    removeExternalFiles: (rels) => vault.removeExternalFiles(rels),
   });
   const { textSaves, saveTextMutation, reportingFailure, clearTextSaveIssues } = persistence;
   const sync = createSyncPeersController({

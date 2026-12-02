@@ -154,8 +154,9 @@ export function createResearchController({ get, set, getGeneration, registerExte
           const archived = await archiveWebPage(
             source.url,
             {
+              // Pi chose these URLs: fetch with the agent jar, never the user's reader session.
               fetchPage: (url) =>
-                invoke<ArchiveFetchedPage>("browse_fetch", { url }),
+                invoke<ArchiveFetchedPage>("browse_fetch", { url, agent: true }),
               writeText: async (targetRelPath, html) => {
                 // The fetch can finish after a vault switch or discarded run.
                 // Re-check before starting a new verified write.

@@ -22,15 +22,20 @@ indexed in bounded background batches. Search, graph, backlinks, and tasks show
 when their results are incomplete. The graph draws nothing until the stored
 index is shown or the first index pass ends, so it never paints a partial or
 previous-vault graph. A vault switch or reopen cancels obsolete
-work; an editor or watcher result that lands first is never replaced by an older
-index result.
+work once the new vault is shown; a switch that fails before that leaves the
+current vault's indexing running, restarts its file watcher and rescans it
+once for changes the stopped watcher missed. An editor or watcher result that
+lands first is never replaced by an older index result.
 
 When a stored index exists, Mesa shows it as soon as it loads, before any
 document is re-read. Search, graph, backlinks and tasks then work from the
 last indexed text while the check below runs; only files missing from the
 stored index count as still indexing. When the check finds changed bytes,
-Mesa replaces only those documents, unless an edit or watcher refresh already
-replaced them. An unchanged index is not written back.
+Mesa replaces only those documents, unless an edit, save or watcher refresh
+already replaced them. A clean open document shows the checked disk text at
+once; a document with unsaved edits keeps them, and its save is refused
+because the disk no longer matches the stored text it was based on. An
+unchanged index is not written back.
 
 The index validates cached text against native SHA-256
 content fingerprints, batched at up to 128 paths per call. Hashing streams source
@@ -56,9 +61,9 @@ empty document. Skipped or failed files remain in the catalog and are matched
 by name only until content loads. Opening a failed file retries the read;
 opening an oversized file offers a deliberate load. Editing stays disabled
 until a real read succeeds. Search reports skipped and failed counts separately.
-On Windows, background indexing also leaves OneDrive online-only files unread
-(and unhashed), so a vault open never downloads them; search counts them as
-online-only. Opening one reads it normally, which downloads it, and it is then
+Background indexing also leaves online-only cloud files unread (and unhashed):
+OneDrive Files On-Demand files on Windows and evicted iCloud Drive files on
+macOS. A vault open never downloads them; search counts them as online-only. Opening one reads it normally, which downloads it, and it is then
 indexed. Files that arrive through the watcher are still read when they appear.
 
 External changes and edits update the shared cache. Saved edits are checked
@@ -148,7 +153,7 @@ Changed buckets supply edits and deletions, including direct cache mutations or
 multiple edits between queries. Representation-only compaction does not change
 the document revision. Initial indexing still visits the full inventory.
 
-External watcher batches run serially within one vault generation. Queued paths coalesce to the latest event kind before their read starts. An older slow read cannot publish after a newer watcher batch; a vault switch or watcher replacement retires queued work. Unsaved text keeps its original save baseline.
+External watcher batches run serially within one vault generation. Queued paths coalesce to the latest event kind before their read starts. An older slow read cannot publish after a newer watcher batch; a vault switch or watcher replacement retires queued work. Unsaved text keeps its original save baseline. A read that overlaps Mesa's own edit or save of that document is dropped; the save's own event follows. Removals in a batch stay pending and commit together (before a rescan, before a change to a known folder, before new files register, and at the end), not once per alternation with other changes. A path that differs from a listed one only by letter case or Unicode form is checked against its folder listing: a rename moves the entry (tabs and the open document follow), and another spelling of the listed file updates that file. Pi activity paths are checked the same way: another spelling of a listed file never adds a second entry, and where a case-sensitive folder lists both names they stay two files.
 
 A resolved external create batch reads each textual addition once with bounded concurrency, then commits one sorted catalogue, notes and text snapshot. Failed reads remain name-only files, without an invented editable baseline. Activity snippets reuse successful reads. Only unresolved paths request a fallback scan.
 
@@ -156,7 +161,7 @@ When the watcher loses events (an inotify queue overflow, another rescan-flagged
 or pathless event, or a watcher error), it sends one root-level `rescan` entry.
 Mesa then runs one vault scan for that batch and applies the difference as
 ordinary creates, removals and size/modification-time changes. An empty listing
-never removes the catalog. The status line reports the rescan.
+never removes the catalog. The status line reports a rescan that found changes.
 
 Pi activity for an already catalogued file records activity and requests a bounded
 preview only. Its watcher notification refreshes content; the activity bridge

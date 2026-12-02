@@ -473,3 +473,31 @@ fn only_official_release_package_urls_are_downloaded() {
     with_user.set_password(Some("pw")).expect("password");
     assert!(!official_package_url(&with_user));
 }
+
+/// Stands in for the pinned plugin's Windows `install_inner`: extract and
+/// write the package (which can fail), then `on_before_exit`, then start the
+/// installer and `exit` (here: return).
+fn plugin_ordered_install(extracts: bool, before_exit: &dyn Fn()) -> Result<(), &'static str> {
+    if !extracts {
+        return Err("extract failed");
+    }
+    before_exit();
+    Ok(())
+}
+
+/// The single-instance lock is released only from the installer's exit hook,
+/// never by an install that fails first, and at most once per process.
+#[test]
+fn the_instance_lock_is_released_only_when_the_installer_exits_and_once() {
+    let prepared = std::sync::atomic::AtomicBool::new(false);
+    let released = std::cell::Cell::new(0);
+    let hook = || {
+        run_once(&prepared, || released.set(released.get() + 1));
+    };
+    assert!(plugin_ordered_install(false, &hook).is_err());
+    assert_eq!(released.get(), 0, "a failing install keeps the lock");
+    plugin_ordered_install(true, &hook).unwrap();
+    assert_eq!(released.get(), 1);
+    hook();
+    assert_eq!(released.get(), 1, "released once");
+}

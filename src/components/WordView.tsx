@@ -5,7 +5,7 @@ import type { VaultFile } from "../types";
 import { EncryptedOfficeGate } from "./EncryptedOfficeGate";
 import { FileFallbackView } from "./FileFallbackView";
 import type { WordCommand, WordImageMime } from "./wordEngine";
-import { useWordDocument, type WordSurfaceFactory } from "./useWordDocument";
+import { useWordDocument, WORD_OPEN_LIMIT, type WordSurfaceFactory } from "./useWordDocument";
 import { formatBytes } from "../lib/formatBytes";
 
 /** Largest picture Mesa inserts; bigger files are refused with a reason. */
@@ -51,7 +51,7 @@ async function pictureSize(bytes: Uint8Array, mime: WordImageMime): Promise<{ wi
 export function WordView(props: WordViewProps) {
   const storeFile = useAppStore((s) => s.fileFor(props.rel));
   return (
-    <EncryptedOfficeGate file={props.file ?? storeFile}>
+    <EncryptedOfficeGate file={props.file ?? storeFile} limit={WORD_OPEN_LIMIT}>
       <WordViewBody {...props} />
     </EncryptedOfficeGate>
   );

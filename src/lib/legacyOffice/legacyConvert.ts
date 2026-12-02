@@ -77,7 +77,8 @@ function wordParagraph(text: string, pageBreakBefore = false): string {
 }
 
 function wordTable(rows: readonly (readonly string[])[]): string {
-  const cols = Math.max(1, ...rows.map((r) => r.length));
+  let cols = 1;
+  for (const row of rows) cols = Math.max(cols, row.length);
   const width = Math.max(400, Math.floor(9000 / cols));
   const grid = `<w:tblGrid>${`<w:gridCol w:w="${width}"/>`.repeat(cols)}</w:tblGrid>`;
   const border = (side: string) => `<w:${side} w:val="single" w:sz="4" w:space="0" w:color="auto"/>`;

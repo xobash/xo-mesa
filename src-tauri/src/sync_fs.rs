@@ -928,29 +928,18 @@ impl RootedTarget {
         }
     }
 
-    /// Move a regular file or directory using held parents; never replace a destination.
+    /// Move a regular file or directory using held parents; never replace a
+    /// destination. A file keeps the link-and-unlink fallback for volumes
+    /// without an exclusive rename (`rename_entry_no_replace`).
     pub(crate) fn move_entry_no_replace(&self, to: &Self) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: both parent descriptors and NUL-terminated names remain owned.
-        let checked = unsafe {
-            libc::fstatat(
-                self.parent.as_raw_fd(),
-                self.name.as_ptr(),
-                meta.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if checked != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: successful fstatat initialized the metadata.
-        let kind = unsafe { meta.assume_init() }.st_mode & libc::S_IFMT;
-        if kind != libc::S_IFREG && kind != libc::S_IFDIR {
-            return Err(invalid_data("recovery source must be a file or directory"));
-        }
-        if renameat_no_replace(&self.parent, &self.name, &to.parent, &to.name) != 0 {
-            return Err(std::io::Error::last_os_error());
+        match entry_kind(&self.parent, &self.name)? {
+            libc::S_IFREG => self.rename_entry_no_replace(to)?,
+            libc::S_IFDIR => {
+                if renameat_no_replace(&self.parent, &self.name, &to.parent, &to.name) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            _ => return Err(invalid_data("recovery source must be a file or directory")),
         }
         self.parent.sync_all()?;
         to.parent.sync_all()
@@ -1016,8 +1005,6 @@ impl RootedTarget {
             if seen > max_entries {
                 return Err(invalid_data("recovery item has too many entries"));
             }
-            let name = std::ffi::CString::new(name)
-                .map_err(|_| invalid_data("directory entry contains NUL"))?;
             if entry_kind(&frame.dir, &name)? != libc::S_IFDIR {
                 // Files, links and special files: unlinkat never follows.
                 unlink_at(&frame.dir, &name, 0)?;
@@ -1030,11 +1017,6 @@ impl RootedTarget {
             stack.push(child);
         }
         Err(invalid_data("recovery item has too many entries"))
-    }
-
-    pub fn rename_no_replace(&self, to: &Self) -> std::io::Result<()> {
-        let (size, hash) = self.fingerprint(&self.name)?;
-        self.move_no_replace(to, size, &hash)
     }
 
     pub(super) fn child(&self, name: &str) -> std::io::Result<Self> {
@@ -1052,45 +1034,283 @@ impl RootedTarget {
     }
 
     pub(super) fn list_dir_names(dir_handle: &std::fs::File) -> std::io::Result<Vec<String>> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: dir_handle owns an open descriptor throughout dup.
-        let duplicate = unsafe { libc::dup(dir_handle.as_raw_fd()) };
-        if duplicate < 0 {
-            return Err(std::io::Error::last_os_error());
+        list_dir_entries(dir_handle)?
+            .into_iter()
+            .map(|name| {
+                name.into_string()
+                    .map_err(|_| invalid_data("directory contains a non-UTF-8 name"))
+            })
+            .collect()
+    }
+
+    /// True when this name and `other` resolve to one directory entry: names
+    /// that differ only by letter case or Unicode form on a volume that folds
+    /// them. Two real hard links are two entries, so names in different
+    /// folders, or both present exactly in one folder, are never the same.
+    pub(super) fn same_entry(&self, other: &Self) -> std::io::Result<bool> {
+        if entry_identity(&self.parent, &self.name)? != entry_identity(&other.parent, &other.name)?
+            || dir_identity(&self.parent)? != dir_identity(&other.parent)?
+        {
+            return Ok(false);
         }
-        // SAFETY: duplicate is nonnegative and ownership transfers to DIR only on success.
-        let dir = unsafe { libc::fdopendir(duplicate) };
-        if dir.is_null() {
-            let error = std::io::Error::last_os_error();
-            // SAFETY: fdopendir failed, so duplicate is still owned here and must be closed.
-            unsafe { libc::close(duplicate) };
+        if self.name == other.name {
+            return Ok(true);
+        }
+        let names = list_dir_entries(&self.parent)?;
+        Ok(!listing_has_both(
+            names.iter().map(|name| name.to_bytes()),
+            self.name.to_bytes(),
+            other.name.to_bytes(),
+        ))
+    }
+
+    /// Give `from_rel` the spelling `to_rel`, where both name one entry
+    /// ([`Self::same_entry`]). Walks from the root; at each segment spelled
+    /// differently whose folder has no entry spelled exactly as `to_rel`, the
+    /// entry is renamed in place. Never unlinks. Returns true when a name
+    /// changed.
+    pub(super) fn respell(root: &Path, from_rel: &str, to_rel: &str) -> std::io::Result<bool> {
+        if safe_join(root, from_rel).is_none() || safe_join(root, to_rel).is_none() {
+            return Err(invalid_data("unsafe sync path"));
+        }
+        let segments = respell_segments(from_rel, to_rel)?;
+        let last = segments.len().saturating_sub(1);
+        let mut dir = Self::open_root_dir(root)?;
+        let mut changed = false;
+        for (index, (from_segment, to_segment)) in segments.into_iter().enumerate() {
+            let to_name = std::ffi::CString::new(to_segment)
+                .map_err(|_| invalid_data("sync path contains NUL"))?;
+            if from_segment != to_segment {
+                let from_name = std::ffi::CString::new(from_segment)
+                    .map_err(|_| invalid_data("sync path contains NUL"))?;
+                changed |= respell_in(&dir, &from_name, &to_name)?;
+            }
+            if index < last {
+                dir = open_dir_at(&dir, &to_name)?;
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// Every entry name of an open directory as bytes, without `.` and `..`.
+#[cfg(unix)]
+fn list_dir_entries(dir_handle: &std::fs::File) -> std::io::Result<Vec<std::ffi::CString>> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: dir_handle owns an open descriptor throughout dup.
+    let duplicate = unsafe { libc::dup(dir_handle.as_raw_fd()) };
+    if duplicate < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: duplicate is nonnegative and ownership transfers to DIR only on success.
+    let dir = unsafe { libc::fdopendir(duplicate) };
+    if dir.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so duplicate is still owned here and must be closed.
+        unsafe { libc::close(duplicate) };
+        return Err(error);
+    }
+    // The duplicate shares the handle's read offset: start from the first entry.
+    // SAFETY: dir is a live DIR pointer.
+    unsafe { libc::rewinddir(dir) };
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: dir is a live DIR pointer until closedir after this loop.
+        let entry = unsafe { libc::readdir(dir) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: entry is non-null and its d_name remains valid until the next readdir call.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    }
+    // SAFETY: dir is live and is closed exactly once after iteration.
+    unsafe { libc::closedir(dir) };
+    Ok(names)
+}
+
+/// Open the folder `name` in `parent` without following a link.
+#[cfg(unix)]
+fn open_dir_at(parent: &std::fs::File, name: &std::ffi::CStr) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: parent is open and name is NUL-terminated; O_NOFOLLOW refuses a link.
+    let raw = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a nonnegative descriptor with no other owner.
+    Ok(unsafe { std::fs::File::from_raw_fd(raw) })
+}
+
+/// Device and inode of `name` in `dir`, without following a final link.
+#[cfg(unix)]
+fn entry_identity(
+    dir: &std::fs::File,
+    name: &std::ffi::CStr,
+) -> std::io::Result<(libc::dev_t, libc::ino_t)> {
+    use std::os::fd::AsRawFd;
+    let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: dir is open, name is NUL-terminated and meta is writable.
+    let checked = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            meta.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if checked != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: successful fstatat initialized the metadata.
+    let meta = unsafe { meta.assume_init() };
+    Ok((meta.st_dev, meta.st_ino))
+}
+
+/// Device and inode of an open folder.
+#[cfg(unix)]
+fn dir_identity(dir: &std::fs::File) -> std::io::Result<(libc::dev_t, libc::ino_t)> {
+    use std::os::fd::AsRawFd;
+    let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: dir is open and meta is writable.
+    if unsafe { libc::fstat(dir.as_raw_fd(), meta.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: successful fstat initialized the metadata.
+    let meta = unsafe { meta.assume_init() };
+    Ok((meta.st_dev, meta.st_ino))
+}
+
+/// Rename `from` to `to` in `dir` when both spell one entry and no entry is
+/// spelled exactly `to`. Returns true when the name changed.
+#[cfg(unix)]
+fn respell_in(
+    dir: &std::fs::File,
+    from: &std::ffi::CStr,
+    to: &std::ffi::CStr,
+) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let spelled = |names: &[std::ffi::CString]| names.iter().any(|name| name.as_c_str() == to);
+    if spelled(&list_dir_entries(dir)?) {
+        return Ok(false);
+    }
+    if entry_identity(dir, from)? != entry_identity(dir, to)? {
+        return Err(invalid_data("journal rename names two different entries"));
+    }
+    if renameat_no_replace(dir, from, dir, to) != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists
+            || entry_identity(dir, from)? != entry_identity(dir, to)?
+        {
             return Err(error);
         }
-        let mut names = Vec::new();
-        loop {
-            // SAFETY: dir is a live DIR pointer until closedir after this loop.
-            let entry = unsafe { libc::readdir(dir) };
-            if entry.is_null() {
-                break;
-            }
-            // SAFETY: entry is non-null and its d_name remains valid until the next readdir call.
-            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-            if name.to_bytes() == b"." || name.to_bytes() == b".." {
-                continue;
-            }
-            match name.to_str() {
-                Ok(name) => names.push(name.to_string()),
-                Err(_) => {
-                    // SAFETY: dir is live and this branch exits before any later use.
-                    unsafe { libc::closedir(dir) };
-                    return Err(invalid_data("directory contains a non-UTF-8 name"));
-                }
+        // Both names still spell one entry, so this rename cannot replace
+        // another file; it only changes the spelling.
+        // SAFETY: dir is open and both names are NUL-terminated.
+        if unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) }
+            != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    dir.sync_all()?;
+    if !spelled(&list_dir_entries(dir)?) {
+        return Err(std::io::Error::other(
+            "this volume kept the old spelling of a renamed entry",
+        ));
+    }
+    Ok(true)
+}
+
+/// The segment pairs of two spellings of one vault path. Names that only
+/// differ by letter case or Unicode form have the same depth.
+pub(super) fn respell_segments<'a>(
+    from: &'a str,
+    to: &'a str,
+) -> std::io::Result<Vec<(&'a str, &'a str)>> {
+    let from_segments: Vec<&str> = from.split('/').collect();
+    let to_segments: Vec<&str> = to.split('/').collect();
+    if from_segments.len() != to_segments.len() {
+        return Err(invalid_data("journal rename spellings differ in depth"));
+    }
+    Ok(from_segments.into_iter().zip(to_segments).collect())
+}
+
+/// True when a folder listing holds both exact names: two real entries.
+pub(super) fn listing_has_both<'a>(
+    names: impl IntoIterator<Item = &'a [u8]>,
+    first: &[u8],
+    second: &[u8],
+) -> bool {
+    let (mut has_first, mut has_second) = (false, false);
+    for name in names {
+        has_first |= name == first;
+        has_second |= name == second;
+    }
+    has_first && has_second
+}
+
+/// Non-Unix [`RootedTarget::same_entry`]: both parents resolve to one folder
+/// and the names are equal or that folder does not list both exactly.
+#[cfg(not(unix))]
+pub(super) fn same_entry_paths(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let (Some(from_parent), Some(to_parent)) = (from.parent(), to.parent()) else {
+        return Ok(false);
+    };
+    let (Some(from_name), Some(to_name)) = (from.file_name(), to.file_name()) else {
+        return Ok(false);
+    };
+    if std::fs::canonicalize(from_parent)? != std::fs::canonicalize(to_parent)? {
+        return Ok(false);
+    }
+    if from_name == to_name {
+        return Ok(true);
+    }
+    let names = dir_entry_names(from_parent)?;
+    Ok(!listing_has_both(
+        names.iter().map(|name| name.as_encoded_bytes()),
+        from_name.as_encoded_bytes(),
+        to_name.as_encoded_bytes(),
+    ))
+}
+
+/// Non-Unix [`RootedTarget::respell`]: top-down under the new spelling of
+/// the earlier segments; each rename holds the parents of its entry.
+#[cfg(not(unix))]
+pub(super) fn respell_paths(root: &Path, from_rel: &str, to_rel: &str) -> std::io::Result<bool> {
+    let mut parent = root.to_path_buf();
+    let mut changed = false;
+    for (from_segment, to_segment) in respell_segments(from_rel, to_rel)? {
+        if from_segment != to_segment {
+            let source = parent.join(from_segment);
+            #[cfg(windows)]
+            let _parents = WindowsParentGuard::acquire(&source, false)?;
+            let spelled = dir_entry_names(&parent)?
+                .iter()
+                .any(|name| name.as_encoded_bytes() == to_segment.as_bytes());
+            if !spelled {
+                std::fs::rename(&source, parent.join(to_segment))?;
+                changed = true;
             }
         }
-        // SAFETY: dir is live and is closed exactly once after iteration.
-        unsafe { libc::closedir(dir) };
-        Ok(names)
+        parent.push(to_segment);
     }
+    Ok(changed)
+}
+
+#[cfg(not(unix))]
+fn dir_entry_names(dir: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
 }
 
 /// One folder being emptied by [`RootedTarget::remove_tree_no_follow`].
@@ -1099,27 +1319,14 @@ struct TreeFrame {
     parent: std::fs::File,
     name: std::ffi::CString,
     dir: std::fs::File,
-    names: Vec<String>,
+    names: Vec<std::ffi::CString>,
 }
 
 #[cfg(unix)]
 impl TreeFrame {
     fn open(parent: &std::fs::File, name: &std::ffi::CStr) -> std::io::Result<Self> {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        // SAFETY: parent is open and name is NUL-terminated; O_NOFOLLOW refuses a link.
-        let raw = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: openat returned a nonnegative descriptor with no other owner.
-        let dir = unsafe { std::fs::File::from_raw_fd(raw) };
-        let names = RootedTarget::list_dir_names(&dir)?;
+        let dir = open_dir_at(parent, name)?;
+        let names = list_dir_entries(&dir)?;
         Ok(Self {
             parent: parent.try_clone()?,
             name: name.to_owned(),

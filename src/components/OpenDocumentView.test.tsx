@@ -145,6 +145,29 @@ it("edits a spreadsheet cell in the grid and saves only content.xml", async () =
   expect(strFromU8(unzipSync(disk.saves[0].bytes)["content.xml"])).toContain('office:value-type="float" office:value="7"><text:p>7</text:p>');
 });
 
+it("commits the spreadsheet formula bar on blur and cancels it only on Escape", async () => {
+  await open("ods", buildOds(), "ods-view");
+  const cells = () => Array.from(host.querySelectorAll<HTMLElement>('[role="gridcell"]'));
+  const cell = (text: string) => cells().find((el) => el.textContent === text);
+  const bar = () => host.querySelector<HTMLInputElement>('[aria-label="Cell contents"]')!;
+  const typeBar = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(bar(), value);
+    bar().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const blurBar = () => act(async () => { bar().dispatchEvent(new FocusEvent("focusout", { bubbles: true })); });
+  act(() => button("Edit").click());
+  await act(async () => cell("3")!.click());
+  typeBar("8");
+  await blurBar();
+  expect(cell("8")).toBeDefined();
+  await act(async () => cell("8")!.click());
+  typeBar("9");
+  await act(async () => { bar().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  await blurBar();
+  expect(cell("8")).toBeDefined();
+  expect(cell("9")).toBeUndefined();
+});
+
 it("edits presentation notes and moves a slide", async () => {
   const opened = buildOdp();
   await open("odp", opened, "odp-view");

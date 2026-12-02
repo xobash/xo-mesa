@@ -144,7 +144,7 @@ async function importZip(
   const targetFolder = safeBaseName(folder);
   if (!targetFolder) throw new Error(`ZIP archive name cannot be represented safely on Windows: ${base}.`);
   const planned = inspectZipForImport(data);
-  const entries = await unzipForImport(data, signal);
+  const entries = await unzipForImport(data, planned, signal);
   for (const { name, expandedBytes } of planned) {
     throwIfImportAborted(signal);
     if (name.endsWith("/")) continue; // directory entry

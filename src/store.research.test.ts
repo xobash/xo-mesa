@@ -147,6 +147,19 @@ describe('Actual store Research async lifecycle boundaries, mocked I/O', () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(boundary.writeArchive).not.toHaveBeenCalled();
     });
+    it('fetches accepted sources for the archive with the agent cookie jar, never the user reader session', async () => {
+        boundary.invoke.mockImplementation(async (name) => name === 'browse_fetch' ? { finalUrl: 'https://example.com/page', contentType: 'text/html', body: '<html><body>Evidence</body></html>' } : undefined);
+        const start = useAppStore.getState().startDeepResearch('test question', { depth, piSurfaceAvailable: true });
+        await vi.advanceTimersByTimeAsync(200);
+        await start;
+        const runId = useAppStore.getState().deepResearch!.runId;
+        boundary.handlers.get('mesa://browse')!({ payload: 'https://example.com/page' });
+        boundary.handlers.get('mesa://deep-research')!({ payload: { runId, kind: 'finish', requestId: 'agent-jar-proof', result: result() } });
+        await vi.advanceTimersByTimeAsync(0);
+        const fetches = boundary.invoke.mock.calls.filter(([name]) => name === 'browse_fetch');
+        expect(fetches.length).toBeGreaterThan(0);
+        for (const [, args] of fetches) expect(args).toEqual({ url: 'https://example.com/page', agent: true });
+    });
     it('must not register an old archive when its text read finishes after a vault switch', async () => {
         const text = deferred<string>();
         boundary.invoke.mockImplementation(async (name) => name === 'browse_fetch' ? { finalUrl: 'https://example.com/page', contentType: 'text/html', body: '<html><body>Evidence</body></html>' }

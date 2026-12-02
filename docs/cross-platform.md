@@ -141,11 +141,14 @@ on pull requests and on manual dispatch:
    workflow repeats the audit and fails seven days before the tracked
    exceptions expire.
 5. **desktop** — needs the frontend, rust and rust-advisory jobs, then a matrix of `windows-latest`,
-   `macos-latest`, `ubuntu-latest` using [`tauri-action`], uploading each
-   platform's bundle as an artifact. `fail-fast: false` so one OS failing
+   `macos-latest`, `ubuntu-latest`. Each runner builds with the command its
+   release runs, `npm run mesa:build` (Mesa's launcher, the locked Tauri CLI
+   and that platform's own packaging tools), with no wrapper action, and
+   uploads the bundle as an artifact. `fail-fast: false` so one OS failing
    doesn't cancel the others.
 
-Linux runners install the WebKitGTK/GTK dev packages first; macOS builds a
+Linux runners install the WebKitGTK/GTK dev packages first and build the
+AppImage and `.deb` bundles a release ships; macOS builds a
 universal binary; Windows builds the release target `x86_64-pc-windows-msvc`,
 explicitly produces NSIS and MSI installers and uses
 the Windows-specific Tauri config (`tauri.windows.conf.json`) with the small
@@ -296,6 +299,14 @@ in a container), so the desktop bundles come from the CI matrix above, not Docke
   stops before planning any change, with the remedy "make this folder
   available offline". Acceptance with a real online-only OneDrive file is
   pending ([native-acceptance.md](native-acceptance.md)).
+- **Online-only cloud files (macOS)** — an iCloud Drive file evicted by
+  "Optimise Mac Storage" (or any File Provider placeholder) carries the
+  `SF_DATALESS` flag. Mesa reads that flag from the file's metadata, which
+  does not download it, and then applies the same rules as on Windows:
+  indexing and fingerprints leave it unread, byte and range reads refuse it as
+  online-only, opening the note downloads it, and sync stops with the same
+  remedy ("Keep Downloaded"). Acceptance with a real evicted iCloud file is
+  pending.
 - **Transient file locks (Windows)** — saves and the sync journal retry
   sharing/lock/access errors briefly (a real access denial fails after about
   700 ms of retries); a read-only file gets a clear message.
@@ -419,14 +430,13 @@ in a container), so the desktop bundles come from the CI matrix above, not Docke
 Unsigned builds run everywhere but show OS warnings. They are development
 artifacts, not end-user release artifacts. For distribution:
 
-- **Windows** — an Authenticode certificate (`tauri-action` supports signing).
+- **Windows** — an Authenticode certificate (`scripts/release-windows.ps1`).
 - **macOS** — Apple Developer ID signing + notarization.
 - **Linux** — AppImage/`.deb` are typically distributed unsigned; optionally GPG-sign.
 
 See `docs/release.md` for the manual release inputs, signing/notarization
 requirements, privacy audit, and publishing sequence.
 
-[`tauri-action`]: https://github.com/tauri-apps/tauri-action
 
 ## Repeatable acceptance
 

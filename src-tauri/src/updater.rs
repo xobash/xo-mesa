@@ -24,6 +24,7 @@
 use crate::update_install;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -454,6 +455,35 @@ pub(crate) struct UpdaterState {
     cancel: Mutex<Option<CancellationToken>>,
     failure: Mutex<Option<FailedAttempt>>,
     failure_loaded: OnceLock<()>,
+    /// Set once `before_installer_exit` has run.
+    exit_prepared: AtomicBool,
+}
+
+/// Runs `work` the first time `flag` is passed; true when it ran.
+pub(crate) fn run_once(flag: &AtomicBool, work: impl FnOnce()) -> bool {
+    let first = !flag.swap(true, Ordering::SeqCst);
+    if first {
+        work();
+    }
+    first
+}
+
+/// The `on_before_exit` hook for the Windows installer: stop Pi and the
+/// activity server, then release the single-instance lock so the relaunched
+/// Mesa is not taken for this one. The pinned plugin (2.12.0) calls it only
+/// after the package is extracted and written, right before it starts the
+/// installer and exits; an install that fails earlier keeps the lock. It
+/// replaces the plugin's default hook, so it also runs that cleanup. Other
+/// platforms never call it.
+fn before_installer_exit<R: Runtime>(app: AppHandle<R>) -> impl Fn() + Send + Sync + 'static {
+    move || {
+        run_once(&app.state::<UpdaterState>().exit_prepared, || {
+            app.cleanup_before_exit();
+            crate::terminal::stop_all_sessions(&app.state::<crate::terminal::TerminalState>());
+            let _ = crate::activity::stop_native();
+            tauri_plugin_single_instance::destroy(&app);
+        });
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -662,7 +692,12 @@ async fn run_check<R: Runtime>(app: &AppHandle<R>, download: bool) -> bool {
                 tauri::async_runtime::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
         }
     }
-    let checked = match app.updater_builder().timeout(CHECK_TIMEOUT).build() {
+    let checked = match app
+        .updater_builder()
+        .timeout(CHECK_TIMEOUT)
+        .on_before_exit(before_installer_exit(app.clone()))
+        .build()
+    {
         Ok(updater) => updater.check().await,
         Err(error) => Err(error),
     };
@@ -819,17 +854,14 @@ fn platform_install<R: Runtime>(
 
 #[cfg(windows)]
 fn platform_install<R: Runtime>(
-    app: &AppHandle<R>,
+    _app: &AppHandle<R>,
     update: &tauri_plugin_updater::Update,
     bytes: Vec<u8>,
     relaunch: bool,
 ) -> Result<(), String> {
-    // `install` exits without `RunEvent::Exit`: stop Pi (its Job Object would
-    // also end it), the activity server and the single-instance lock first,
-    // so a relaunched Mesa is not mistaken for this one.
-    crate::terminal::stop_all_sessions(&app.state::<crate::terminal::TerminalState>());
-    let _ = crate::activity::stop_native();
-    tauri_plugin_single_instance::destroy(app);
+    // `install` exits without `RunEvent::Exit`. Pi, the activity server and
+    // the single-instance lock are released by `before_installer_exit`, set
+    // when the update was found, only once the installer is about to start.
     update
         .clone()
         .restart_after_install(relaunch)

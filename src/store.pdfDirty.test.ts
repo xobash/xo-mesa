@@ -67,3 +67,17 @@ it('asks before a split-pane switch moves the live editor away', async () => {
   expect(store().docSplit).toEqual({ active: 'doc', other: 'Note.md' });
   expect(store().activePath).toBe('Scan.pdf');
 });
+
+it('moves or forgets unreadable-text reasons when such a file is renamed or deleted in Mesa', async () => {
+  io.rename.mockImplementation(async (_root: string, _from: string, to: string) => file(to));
+  io.remove.mockResolvedValue(undefined);
+  useAppStore.setState({ files: [file('Huge.md'), file('Bad.md'), file('Note.md')], activePath: 'Note.md', openTabs: ['Note.md'],
+    unreadableTextReasons: { 'Huge.md': 'skipped', 'Bad.md': 'failed' }, unindexedTextFiles: 2, skippedTextFiles: 1, failedTextFiles: 1 });
+  store().setBinaryDirty('Scan.pdf', false);
+  await store().renameNote('Huge.md', 'Renamed');
+  expect(store().fileFor('Renamed.md')).toBeDefined();
+  expect(store()).toMatchObject({ unreadableTextReasons: { 'Renamed.md': 'skipped', 'Bad.md': 'failed' }, unindexedTextFiles: 2, skippedTextFiles: 1, failedTextFiles: 1 });
+  await store().deleteEntry('Bad.md');
+  expect(store().fileFor('Bad.md')).toBeUndefined();
+  expect(store()).toMatchObject({ unreadableTextReasons: { 'Renamed.md': 'skipped' }, unindexedTextFiles: 1, skippedTextFiles: 1, failedTextFiles: 0 });
+});

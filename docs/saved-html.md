@@ -90,6 +90,9 @@ same-document SVG references. Whole-document scans stay linear on hostile
 input, and `srcset` follows the HTML candidate rules, so commas inside a URL
 stay part of it. Preview cards refuse
 more than four million characters and never present truncated HTML as complete.
+A page whose catalog size is above 4 MiB is refused before any read; a page of
+unknown size is read through the bounded native byte read, never in full
+(`PreviewCard.behavior.test.tsx`).
 Existing HTML, frame, archive, viewer and reader test suites cover local assets,
 CSS, fonts, SVG references, consent cancellation/revocation, size refusal and
 broker rewriting.

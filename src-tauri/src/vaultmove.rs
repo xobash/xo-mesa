@@ -27,8 +27,10 @@ fn move_confined(root: &Path, from: &Path, to: &Path) -> Result<(), String> {
             true,
         )
         .map_err(|e| e.to_string())?;
+        // A local rename moves the entry only; it never reads the file's
+        // bytes (sync's hashed move guards content it transfers).
         source
-            .rename_no_replace(&destination)
+            .move_entry_no_replace(&destination)
             .map_err(|e| e.to_string())
     }
     #[cfg(windows)]
@@ -58,10 +60,11 @@ fn unique_case_hop(from: &Path) -> Result<PathBuf, String> {
     // The recognised rescue form lets crash recovery restore the source name
     // if the process stops between the two hops.
     for attempt in 0..32_u32 {
-        let candidate = parent.join(format!(
-            ".{name}.mesa-rescue-{}-{:x}r{attempt}.tmp",
-            crate::sync_core::now_ms(),
-            std::process::id()
+        let candidate = parent.join(crate::vaultscope::write_artifact_name(
+            name,
+            "rescue",
+            &crate::sync_core::now_ms().to_string(),
+            &format!("{:x}r{attempt}", std::process::id()),
         ));
         if !candidate.exists() {
             return Ok(candidate);

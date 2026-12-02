@@ -29,7 +29,7 @@ vi.mock("../lib/documentBytesSave", () => ({
   saveDocumentBytes: io.save,
   DocumentChangedOnDiskError: class extends Error {},
 }));
-vi.mock("./FileFallbackView", () => ({ FileFallbackView: () => <div>file details</div> }));
+vi.mock("./FileFallbackView", () => ({ FileFallbackView: ({ notice }: { notice?: string }) => <div>file details {notice}</div> }));
 /** When set, a row move waits for `release` (the worker is still running). */
 const rowGate = vi.hoisted(() => ({ wait: null as Promise<void> | null }));
 vi.mock("../lib/ooxml/xlsxWorkerClient", async (original) => {
@@ -221,4 +221,83 @@ it("still explains a file it cannot open under StrictMode", async () => {
   io.read.mockResolvedValue(new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]));
   await act(async () => root.render(<StrictMode><SpreadsheetView rel="Book.xlsx" editable /></StrictMode>));
   await vi.waitFor(() => expect(host.textContent).toMatch(/encrypted or in the legacy binary Office format/));
+});
+
+const formulaBar = () => host.querySelector<HTMLInputElement>('[aria-label="Cell contents"]')!;
+async function typeInput(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    input.focus();
+    setter.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+const blur = (input: HTMLInputElement) => act(async () => { input.blur(); });
+
+it("commits the formula bar on blur once, and Escape still cancels", async () => {
+  await mount();
+  await act(async () => button("Edit")!.click());
+  await act(async () => cell("25%").click());
+  await typeInput(formulaBar(), "40%");
+  await blur(formulaBar());
+  expect(cell("40%")).toBeDefined();
+  await act(async () => button("Undo")!.click());
+  expect(cell("25%")).toBeDefined();
+  expect(button("Undo")!.disabled).toBe(true);
+
+  await act(async () => cell("25%").click());
+  await typeInput(formulaBar(), "41%");
+  await key(formulaBar(), "Enter");
+  await blur(formulaBar());
+  expect(cell("41%")).toBeDefined();
+  await act(async () => button("Undo")!.click());
+  expect(cell("25%")).toBeDefined();
+  expect(button("Undo")!.disabled).toBe(true);
+
+  await act(async () => cell("25%").click());
+  await typeInput(formulaBar(), "99%");
+  await key(formulaBar(), "Escape");
+  await blur(formulaBar());
+  expect(cell("25%")).toBeDefined();
+  expect(cells().some((el) => el.textContent === "99%")).toBe(false);
+  expect(button("Undo")!.disabled).toBe(true);
+});
+
+it("commits a sheet rename on blur, keeps a refused name open, and cancels it on Escape", async () => {
+  const tabs = () => [...host.querySelectorAll('[role="tab"]')].map((t) => t.textContent);
+  const field = () => host.querySelector<HTMLInputElement>('[aria-label="Sheet name"]');
+  await mount();
+  await act(async () => button("Edit")!.click());
+  await act(async () => button("Rename sheet")!.click());
+  await typeInput(field()!, "Renamed");
+  await blur(field()!);
+  expect(host.textContent).toContain("Mesa cannot rename this sheet");
+  expect(field()!.value).toBe("Renamed");
+  await act(async () => root.unmount());
+  root = createRoot(host);
+
+  io.read.mockResolvedValue(buildPackage(workbookParts({ sheets: [{ name: "Plain", xml: plainSheet(2, 2) }, { name: "Two", xml: plainSheet(2, 2) }], calcChain: false })));
+  await mount();
+  await act(async () => button("Edit")!.click());
+  await act(async () => button("Rename sheet")!.click());
+  await typeInput(field()!, "Renamed");
+  await blur(field()!);
+  expect(tabs()).toEqual(["Renamed", "Two"]);
+  expect(field()).toBeNull();
+  await act(async () => button("Undo")!.click());
+  expect(tabs()).toEqual(["Plain", "Two"]);
+  expect(button("Undo")!.disabled).toBe(true);
+  await act(async () => button("Rename sheet")!.click());
+  await typeInput(field()!, "Ignored");
+  await key(field()!, "Escape");
+  expect(field()).toBeNull();
+  expect(tabs()).toEqual(["Plain", "Two"]);
+});
+
+it("refuses a workbook above the open limit by its known size without reading it", async () => {
+  io.file = { ...io.file, size: 400 * 1024 * 1024 };
+  await act(async () => root.render(<SpreadsheetView rel="Book.xlsx" editable />));
+  await vi.waitFor(() => expect(host.textContent).toContain("larger than 64 MiB"));
+  expect(io.read).not.toHaveBeenCalled();
+  expect(host.textContent).toContain("file details");
 });

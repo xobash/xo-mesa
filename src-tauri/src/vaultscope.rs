@@ -258,13 +258,30 @@ fn approved_roots_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_approved_roots(path: &Path) -> Result<ApprovedRoots, String> {
-    cached_approved_roots(path, &APPROVED_ROOTS)
+    cached_approved_roots(path, &APPROVED_ROOTS).map_err(RecordError::into_message)
+}
+
+/// Why the approval record could not be loaded. Only `Damaged` may be
+/// rebuilt from a fresh dialog grant; `Unreadable` (permissions, a file held
+/// by another process, I/O, not a regular file) keeps every approval.
+#[derive(Debug)]
+enum RecordError {
+    Damaged(String),
+    Unreadable(String),
+}
+
+impl RecordError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Damaged(message) | Self::Unreadable(message) => message,
+        }
+    }
 }
 
 fn cached_approved_roots(
     path: &Path,
     cache: &Mutex<Option<(PathBuf, ApprovedRoots)>>,
-) -> Result<ApprovedRoots, String> {
+) -> Result<ApprovedRoots, RecordError> {
     let mut cached = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -289,25 +306,37 @@ fn invalidate_approved_roots() {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
-fn read_approved_roots(path: &Path) -> Result<ApprovedRoots, String> {
-    match super::sync_core::open_file_no_follow(path).and_then(|mut file| {
+/// Largest approval record read; a longer one is damaged.
+const RECORD_LIMIT: usize = 1024 * 1024;
+
+fn read_approved_roots(path: &Path) -> Result<ApprovedRoots, RecordError> {
+    let read = crate::sync_core::platform_fs::retry_transient_lock(|| {
+        let mut file = super::sync_core::open_file_no_follow(path)?;
         use std::io::Read;
         let mut bytes = Vec::new();
         file.by_ref()
-            .take(1024 * 1024 + 1)
+            .take(RECORD_LIMIT as u64 + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > 1024 * 1024 {
-            return Err(std::io::Error::other(
-                "Vault approval record exceeds its limit",
-            ));
-        }
         Ok(bytes)
-    }) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|error| format!("cannot read approved vault roots: {error}")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ApprovedRoots::default()),
-        Err(error) => Err(format!("cannot read approved vault roots: {error}")),
+    });
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ApprovedRoots::default())
+        }
+        Err(error) => {
+            return Err(RecordError::Unreadable(format!(
+                "cannot read approved vault roots: {error}"
+            )))
+        }
+    };
+    if bytes.len() > RECORD_LIMIT {
+        return Err(RecordError::Damaged(
+            "cannot read approved vault roots: Vault approval record exceeds its limit".into(),
+        ));
     }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| RecordError::Damaged(format!("cannot read approved vault roots: {error}")))
 }
 
 fn require_approved_from(approval_path: &Path, root: &str) -> Result<PathBuf, String> {
@@ -431,7 +460,11 @@ fn windows_leaf_name_allowed(name: &str) -> bool {
     !crate::sync_core::windows_reserved_segment(name)
 }
 
-fn require_approved_write_target_from(approval_path: &Path, path: &str) -> Result<PathBuf, String> {
+/// A checked save target and the outermost approved root that contains it.
+fn require_approved_write_target_from(
+    approval_path: &Path,
+    path: &str,
+) -> Result<(PathBuf, PathBuf), String> {
     normalized_root(path)?;
     let input = Path::new(path);
     let parent = input.parent().ok_or("vault file has no parent")?;
@@ -446,13 +479,17 @@ fn require_approved_write_target_from(approval_path: &Path, path: &str) -> Resul
     let canonical_parent =
         resolve_path(parent).map_err(|error| format!("vault folder is unavailable: {error}"))?;
     let approved = load_approved_roots(approval_path)?;
-    if !approved.roots.iter().any(|root| {
-        resolve_path(root).ok().is_some_and(|approved_root| {
-            under_root(&canonical_parent, &approved_root).is_some_and(visible_vault_path)
+    let Some(vault_root) = approved
+        .roots
+        .iter()
+        .filter_map(|root| resolve_path(root).ok())
+        .filter(|approved_root| {
+            under_root(&canonical_parent, approved_root).is_some_and(visible_vault_path)
         })
-    }) {
+        .min_by_key(|approved_root| approved_root.components().count())
+    else {
         return Err("vault file is outside the approved folders".into());
-    }
+    };
     let target = canonical_parent.join(name);
     match fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
@@ -471,10 +508,13 @@ fn require_approved_write_target_from(approval_path: &Path, path: &str) -> Resul
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("vault file is unavailable: {error}")),
     }
-    Ok(target)
+    Ok((target, vault_root))
 }
 
-pub fn require_approved_write_target(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
+pub fn require_approved_write_target(
+    app: &AppHandle,
+    path: &str,
+) -> Result<(PathBuf, PathBuf), String> {
     require_approved_write_target_from(&approved_roots_path(app)?, path)
 }
 
@@ -524,12 +564,13 @@ pub fn vault_flush_file(app: AppHandle, path: String) -> Result<(), String> {
 }
 
 fn load_for_authorization(path: &Path, granted_by_dialog: bool) -> Result<ApprovedRoots, String> {
-    match load_approved_roots(path) {
+    match cached_approved_roots(path, &APPROVED_ROOTS) {
         Ok(roots) => Ok(roots),
         // A fresh native picker grant is sufficient authority to rebuild a
-        // damaged local record. An arbitrary renderer path is not.
-        Err(_) if granted_by_dialog => Ok(ApprovedRoots::default()),
-        Err(error) => Err(error),
+        // damaged local record. An arbitrary renderer path is not, and a
+        // record that cannot be read now is never rebuilt.
+        Err(RecordError::Damaged(_)) if granted_by_dialog => Ok(ApprovedRoots::default()),
+        Err(error) => Err(error.into_message()),
     }
 }
 
@@ -691,6 +732,68 @@ pub(crate) fn parse_write_artifact(name: &str) -> Option<WriteArtifact<'_>> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     (digits(stamp) && token_ok).then_some(WriteArtifact::Write { target, label })
+}
+
+/// Longest file name Mesa creates, in bytes. APFS counts characters and NTFS
+/// UTF-16 units, so a byte count is the strictest of the three limits.
+const NAME_LIMIT: usize = 255;
+/// Hex digits of the target-name hash in a shortened artifact name.
+const SHORT_HASH_HEX: usize = 16;
+
+fn target_name_hash(target: &str) -> String {
+    let mut hash = crate::hex::sha256_hex(target.as_bytes());
+    hash.truncate(SHORT_HASH_HEX);
+    hash
+}
+
+/// The one naming rule for Mesa write artifacts, parsed by
+/// [`parse_write_artifact`]: `.{target}.mesa-{label}-{stamp}-{token}.tmp`.
+/// When that exceeds [`NAME_LIMIT`], `{target}` becomes `{prefix}~{hash}`:
+/// the longest prefix that fits, cut at a character boundary, and the first
+/// 16 hex digits of SHA-256 of the full target name
+/// ([`artifact_target_name`] maps it back).
+pub(crate) fn write_artifact_name(target: &str, label: &str, stamp: &str, token: &str) -> String {
+    let suffix = format!(".mesa-{label}-{stamp}-{token}.tmp");
+    if 1 + target.len() + suffix.len() <= NAME_LIMIT {
+        return format!(".{target}{suffix}");
+    }
+    let room = NAME_LIMIT.saturating_sub(2 + SHORT_HASH_HEX + suffix.len());
+    let end = (0..=room.min(target.len()))
+        .rev()
+        .find(|&end| target.is_char_boundary(end))
+        .unwrap_or(0);
+    format!(".{}~{}{suffix}", &target[..end], target_name_hash(target))
+}
+
+/// The name of the file a parsed artifact in `dir` belongs to. A shortened
+/// target (`{prefix}~{hash}`) maps to the visible sibling whose full name it
+/// abbreviates; without one (the file was removed or renamed) the shortened
+/// target itself is the name, so a kept original still restores as a
+/// visible file.
+pub(crate) fn artifact_target_name(dir: &Path, target: &str) -> Result<String, String> {
+    let Some((prefix, hash)) = target.rsplit_once('~') else {
+        return Ok(target.to_string());
+    };
+    let is_hash = hash.len() == SHORT_HASH_HEX
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !is_hash {
+        return Ok(target.to_string());
+    }
+    for entry in fs::read_dir(dir).map_err(|e| format!("cannot list artifact folder: {e}"))? {
+        let entry = entry.map_err(|e| format!("cannot list artifact folder: {e}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.len() > prefix.len()
+            && name.starts_with(prefix)
+            && !name.starts_with('.')
+            && target_name_hash(name) == hash
+        {
+            return Ok(name.to_string());
+        }
+    }
+    Ok(target.to_string())
 }
 
 /// Give the fs plugin exact paths for Mesa's hidden write artifacts. The

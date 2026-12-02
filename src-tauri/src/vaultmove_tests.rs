@@ -165,3 +165,55 @@ fn renames_names_that_only_windows_reserves() {
     }
     assert!(vault.0.join("Why not?.md").exists());
 }
+
+/// A rename moves the directory entry only: it never reads the file, so a
+/// file Mesa cannot read still renames, in one hop or two.
+#[cfg(unix)]
+#[test]
+fn renames_a_file_whose_bytes_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads any file
+    }
+    let vault = TempVault::new("unreadable");
+    vault.write("Locked.md", "secret");
+    let root = fs::canonicalize(&vault.0).unwrap();
+    fs::set_permissions(root.join("Locked.md"), fs::Permissions::from_mode(0o000)).unwrap();
+    let plain = rename_no_replace(&root, "Locked.md", "moved/Locked.md", false);
+    let case_only = rename_no_replace(&root, "moved/Locked.md", "moved/locked.md", true);
+    let names: Vec<_> = fs::read_dir(root.join("moved"))
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    for name in &names {
+        let _ = fs::set_permissions(
+            root.join("moved").join(name),
+            fs::Permissions::from_mode(0o600),
+        );
+    }
+    let _ = fs::set_permissions(root.join("Locked.md"), fs::Permissions::from_mode(0o600));
+    assert_eq!(plain, Ok(()));
+    assert_eq!(case_only, Ok(()));
+    assert_eq!(names, vec!["locked.md".to_string()]);
+    assert_eq!(fs::read(root.join("moved/locked.md")).unwrap(), b"secret");
+}
+
+#[test]
+fn case_only_rename_of_a_name_near_the_length_limit() {
+    let vault = TempVault::new("case-long");
+    let from = format!("A{}.md", "b".repeat(246));
+    let to = format!("a{}.md", "b".repeat(246));
+    assert_eq!(from.len(), 250);
+    vault.write(&from, "long");
+    let root = fs::canonicalize(&vault.0).unwrap();
+    rename_no_replace(&root, &from, &to, true).unwrap();
+    let names: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(names, vec![to.clone()]);
+    assert_eq!(fs::read(root.join(&to)).unwrap(), b"long");
+}

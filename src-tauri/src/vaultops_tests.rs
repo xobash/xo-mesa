@@ -264,3 +264,26 @@ fn recovery_and_artifact_names_share_one_grammar() {
         assert!(!recovery(rel), "{rel}");
     }
 }
+/// A failed move to recovery leaves no empty trash folders behind, so the
+/// recovery list never shows a deleted folder that cannot be restored.
+#[test]
+fn moving_a_missing_file_to_recovery_leaves_no_ghost_folder() {
+    let root = std::env::temp_dir().join(format!("mesa-ops-ghost-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    assert!(move_to_recovery(&root, "a/b/missing.md").is_err());
+    assert!(list_recovery(&root).unwrap().is_empty());
+    assert!(
+        !root.join(".mesa-trash").exists()
+            || fs::read_dir(root.join(".mesa-trash"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+    fs::write(root.join("a/b/note.md"), b"note").unwrap();
+    move_to_recovery(&root, "a/b/note.md").unwrap();
+    let listed = list_recovery(&root).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].original_rel_path, "a/b/note.md");
+    fs::remove_dir_all(root).unwrap();
+}

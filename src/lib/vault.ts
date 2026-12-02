@@ -342,11 +342,13 @@ export async function sniffVaultText(file: VaultFile): Promise<boolean> {
   return looksLikeUtf8Text(bytes.subarray(0, TEXT_SNIFF_BYTES), bytes.length < TEXT_SNIFF_BYTES);
 }
 
-/** Write text only for files accepted by isOpenableTextFile; binary formats use byte-oriented writes. */
+/** Write text only for files accepted by isOpenableTextFile; binary formats use byte-oriented writes.
+ *  `expectedCurrentContent`: text = replace exactly that disk text; null =
+ *  create only (the target must be missing; its folder is created). */
 export async function writeNote(
   file: VaultFile,
   content: string,
-  expectedCurrentContent?: string
+  expectedCurrentContent?: string | null
 ): Promise<void> {
   if (!isOpenableTextFile(file)) {
     throw new Error(
@@ -359,13 +361,14 @@ export async function writeNote(
   }
   const encoder = new TextEncoder();
   let prefix = "";
-  if (IN_TAURI && expectedCurrentContent !== undefined) {
+  if (expectedCurrentContent === null) await ensureDir(parentDir(file.path));
+  if (IN_TAURI && typeof expectedCurrentContent === "string") {
     const head = await readVaultBytes(file.path, 3, false);
     if (head.length === 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) prefix = "\uFEFF";
   }
   const encode = (text: string) => encoder.encode(prefix && !text.startsWith(prefix) ? prefix + text : text);
   await persistVerifiedBytes(file.path, encode(content), VAULT_FS, {
-    expectedCurrentBytes: expectedCurrentContent === undefined ? undefined : encode(expectedCurrentContent),
+    expectedCurrentBytes: expectedCurrentContent == null ? expectedCurrentContent : encode(expectedCurrentContent),
   });
 }
 

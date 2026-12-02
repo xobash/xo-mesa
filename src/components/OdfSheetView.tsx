@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { formatCellRef, MAX_SHEET_COLUMNS, MAX_SHEET_ROWS, type CellRange } from "../lib/cellRef";
 import type { OdfPackage } from "../lib/odf/odfPackage";
 import {
@@ -41,7 +41,10 @@ export function OdfSheetView({ file, editable, onDirtyChange }: { file: VaultFil
   const editor = useOdfEditor(file, SHEET_SPEC, onDirtyChange);
   const [position, setPosition] = useState(0);
   const [cursor, setCursor] = useState<GridCursor | null>(null);
-  const [bar, setBar] = useState<string | null>(null);
+  const [bar, setBarState] = useState<string | null>(null);
+  // The typed formula-bar text; a ref so Enter or Escape followed by blur acts once.
+  const barRef = useRef<string | null>(null);
+  const setBar = (value: string | null) => { barRef.current = value; setBarState(value); };
   const opened = useMemo(() => {
     if (!editor.pkg) return null;
     try { return { wb: workbookOf(editor.pkg), error: null }; } catch (error) { return { wb: null, error: error instanceof Error ? error.message : String(error) }; }
@@ -85,6 +88,14 @@ export function OdfSheetView({ file, editable, onDirtyChange }: { file: VaultFil
       return next;
     });
   };
+  /** Enter and blur commit the typed text through the same refusal check; Escape is the only cancel. */
+  const commitBar = () => {
+    const value = barRef.current;
+    setBar(null);
+    if (value === null || !cursor || !sheet) return;
+    const refusal = odsCellRefusal(sheet, cursor.row, cursor.col);
+    if (refusal) editor.setStatus(refusal); else commit(cursor.row, cursor.col, value);
+  };
   const rowCount = sheet ? Math.min(MAX_SHEET_ROWS, Math.max(sheet.usedRows, cursor ? cursor.row + 1 : 0) + EXTRA_ROWS) : 0;
   const maxColumns = sheet?.declaredColumns || MAX_SHEET_COLUMNS;
   const columnCount = sheet ? Math.min(maxColumns, Math.max(sheet.usedColumns, cursor ? cursor.col + 1 : 0) + EXTRA_COLUMNS) : 0;
@@ -100,14 +111,10 @@ export function OdfSheetView({ file, editable, onDirtyChange }: { file: VaultFil
           value={bar ?? (cursor ? editOf(cursor.row, cursor.col) : "")}
           onChange={(e) => setBar(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && cursor && bar !== null && sheet) {
-              e.preventDefault();
-              const refusal = odsCellRefusal(sheet, cursor.row, cursor.col);
-              if (refusal) editor.setStatus(refusal); else commit(cursor.row, cursor.col, bar);
-              setBar(null);
-            } else if (e.key === "Escape") { e.preventDefault(); setBar(null); }
+            if (e.key === "Enter" && cursor && barRef.current !== null && sheet) { e.preventDefault(); commitBar(); }
+            else if (e.key === "Escape") { e.preventDefault(); setBar(null); }
           }}
-          onBlur={() => setBar(null)} />
+          onBlur={commitBar} />
       </div>
       {sheet ? (
         <DataGrid key={index} rowCount={rowCount} columnCount={columnCount} cell={cell} editText={editOf} editable={canEdit}

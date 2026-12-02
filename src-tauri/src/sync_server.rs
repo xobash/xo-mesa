@@ -592,8 +592,8 @@ pub(super) async fn handle_hyper(
         return hyper_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
 
-    let _access = match crate::vaulttransaction::access(&root).await {
-        Ok(guard) => guard,
+    let access = match crate::vaulttransaction::access(&root).await {
+        Ok(guard) => RequestLease::new(guard),
         Err(error) => return hyper_response(StatusCode::CONFLICT, error),
     };
 
@@ -605,26 +605,56 @@ pub(super) async fn handle_hyper(
     }
 
     if path == "/sync/manifest" && method == HyperMethod::GET {
-        return serve_manifest(&root, &app).await;
+        return serve_manifest(&root, &app, &access).await;
     }
 
     if path == "/sync/journal" && method == HyperMethod::GET {
-        return serve_journal_get(&root).await;
+        return serve_journal_get(&root, &access).await;
     }
 
     if path == "/sync/journal" && method == HyperMethod::PUT {
-        return serve_journal_put(&mut req, &root, &app).await;
+        return serve_journal_put(&mut req, &root, &app, &access).await;
     }
 
     if path == "/sync/base" && method == HyperMethod::PUT {
-        return serve_base_put(&mut req, &root).await;
+        return serve_base_put(&mut req, &root, &access).await;
     }
 
     if path == "/sync/file" {
-        return serve_file(&mut req, &root, &app, peer, &method, &query).await;
+        return serve_file(&mut req, &root, &app, peer, &method, &query, &access).await;
     }
 
     hyper_response(StatusCode::NOT_FOUND, "not found")
+}
+
+/// One request's vault access lease, shared with its blocking work. A
+/// blocking task keeps running after its request future is dropped (client
+/// disconnect, server shutdown), so each task holds a clone: the lease ends
+/// only when the request and all of its blocking work have ended.
+#[derive(Clone)]
+pub(super) struct RequestLease {
+    _held: Arc<tokio::sync::RwLockReadGuard<'static, ()>>,
+}
+
+impl RequestLease {
+    pub(super) fn new(guard: tokio::sync::RwLockReadGuard<'static, ()>) -> Self {
+        Self {
+            _held: Arc::new(guard),
+        }
+    }
+
+    /// `tokio::task::spawn_blocking` holding this lease until `work` returns.
+    pub(super) fn spawn_blocking<F, R>(&self, work: F) -> tokio::task::JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let lease = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            work()
+        })
+    }
 }
 
 /// `GET /sync/identity`: unauthenticated first contact (key exchange proof).
@@ -694,26 +724,31 @@ async fn serve_activity(
 }
 
 /// `GET /sync/manifest`: a complete manifest, or 503 when the scan skipped a path.
-async fn serve_manifest(root: &Arc<PathBuf>, app: &tauri::AppHandle) -> HyperResponse<HyperBody> {
+async fn serve_manifest(
+    root: &Arc<PathBuf>,
+    app: &tauri::AppHandle,
+    access: &RequestLease,
+) -> HyperResponse<HyperBody> {
     let started = Instant::now();
     let manifest_root = root.as_ref().clone();
     // Journal reconciliation takes a std mutex and fsyncs: keep it on the
     // blocking pool with the scan.
-    let (entries, skipped, reconciled) = match tokio::task::spawn_blocking(move || {
-        let _scan_guard = manifest_lock()
-            .lock()
-            .map_err(|_| "manifest lock poisoned".to_string())?;
-        let (entries, skipped) = sync_core::build_manifest(&manifest_root);
-        let reconciled = if skipped.is_empty() {
-            sync_core::reconcile_complete_journal(&manifest_root, &entries, &skipped)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-        } else {
-            Ok(())
-        };
-        Ok::<_, String>((entries, skipped, reconciled))
-    })
-    .await
+    let (entries, skipped, reconciled) = match access
+        .spawn_blocking(move || {
+            let _scan_guard = manifest_lock()
+                .lock()
+                .map_err(|_| "manifest lock poisoned".to_string())?;
+            let (entries, skipped) = sync_core::build_manifest(&manifest_root);
+            let reconciled = if skipped.is_empty() {
+                sync_core::reconcile_complete_journal(&manifest_root, &entries, &skipped)
+                    .map(|reconciled| reconciled.warning)
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(None)
+            };
+            Ok::<_, String>((entries, skipped, reconciled))
+        })
+        .await
     {
         Ok(Ok(manifest)) => manifest,
         Ok(Err(error)) => return hyper_response(StatusCode::INTERNAL_SERVER_ERROR, error),
@@ -735,12 +770,14 @@ async fn serve_manifest(root: &Arc<PathBuf>, app: &tauri::AppHandle) -> HyperRes
             "vault scan incomplete; fix the listed path and retry",
         );
     }
-    if let Err(error) = reconciled {
-        emit_log(
+    match reconciled {
+        Ok(Some(warning)) => emit_log(app, "warn", format!("[serve] {warning}")),
+        Ok(None) => {}
+        Err(error) => emit_log(
             app,
             "warn",
             format!("[serve] journal reconciliation failed: {error}"),
-        );
+        ),
     }
     emit_log(
         app,
@@ -755,16 +792,17 @@ async fn serve_manifest(root: &Arc<PathBuf>, app: &tauri::AppHandle) -> HyperRes
 }
 
 /// `GET /sync/journal`: this vault's journal in wire form.
-async fn serve_journal_get(root: &Arc<PathBuf>) -> HyperResponse<HyperBody> {
+async fn serve_journal_get(root: &Arc<PathBuf>, access: &RequestLease) -> HyperResponse<HyperBody> {
     let journal_root = root.as_ref().clone();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let journal = sync_core::load_journal(&journal_root)
-            .map_err(|error| format!("journal unavailable: {error}"))?;
-        sync_core::journal_wire_bytes(&journal)
-            .map(|bytes| String::from_utf8(bytes).expect("JSON is UTF-8"))
-            .map_err(|error| format!("journal encode failed: {error}"))
-    })
-    .await;
+    let loaded = access
+        .spawn_blocking(move || {
+            let journal = sync_core::load_journal_for_wire(&journal_root)
+                .map_err(|error| format!("journal unavailable: {error}"))?;
+            sync_core::journal_wire_bytes(&journal)
+                .map(|bytes| String::from_utf8(bytes).expect("JSON is UTF-8"))
+                .map_err(|error| format!("journal encode failed: {error}"))
+        })
+        .await;
     match loaded {
         Ok(Ok(body)) => hyper_json(body),
         Ok(Err(error)) => hyper_response(StatusCode::INTERNAL_SERVER_ERROR, error),
@@ -772,11 +810,36 @@ async fn serve_journal_get(root: &Arc<PathBuf>) -> HyperResponse<HyperBody> {
     }
 }
 
+/// The blocking step of `PUT /sync/journal`. Notes a possible vault change
+/// when an operation ran or the apply failed part way.
+pub(super) fn apply_served_journal(
+    root: &Path,
+    sender: Option<&str>,
+    incoming: &mut sync_core::SyncJournal,
+) -> Result<
+    (
+        sync_core::SyncJournal,
+        Vec<sync_core::JournalOperationOutcome>,
+    ),
+    String,
+> {
+    sync_core::accept_peer_journal(incoming, "peer journal").map_err(|error| error.to_string())?;
+    let applied = sync_core::apply_bound_incoming_journal(root, sender, incoming);
+    if applied
+        .as_ref()
+        .map_or(true, |(_, outcomes)| !outcomes.is_empty())
+    {
+        note_served_vault_change();
+    }
+    applied.map_err(|error| error.to_string())
+}
+
 /// `PUT /sync/journal`: apply the peer's journal operations, reply with ours.
 async fn serve_journal_put(
     req: &mut HyperRequest<Incoming>,
     root: &Arc<PathBuf>,
     app: &tauri::AppHandle,
+    access: &RequestLease,
 ) -> HyperResponse<HyperBody> {
     // The shared sync key authenticates incoming requests. This identity
     // associates their journal participant with the saved peer for retirement;
@@ -811,17 +874,15 @@ async fn serve_journal_put(
         Err(_) => return hyper_response(StatusCode::BAD_REQUEST, "invalid sync journal"),
     };
     let root_for_apply = root.as_ref().clone();
-    let result = tokio::task::spawn_blocking(move || {
-        sync_core::accept_peer_journal(&mut incoming, "peer journal")
-            .map_err(|error| error.to_string())?;
-        if let Some(fingerprint) = sender_fingerprint {
-            sync_core::bind_journal_peer(&root_for_apply, &fingerprint, &incoming.device, false)
-                .map_err(|error| error.to_string())?;
-        }
-        sync_core::apply_incoming_journal(&root_for_apply, &incoming)
-            .map_err(|error| error.to_string())
-    })
-    .await;
+    let result = access
+        .spawn_blocking(move || {
+            apply_served_journal(
+                &root_for_apply,
+                sender_fingerprint.as_deref(),
+                &mut incoming,
+            )
+        })
+        .await;
     match result {
         Ok(Ok((journal, outcomes))) => {
             for outcome in outcomes {
@@ -850,6 +911,7 @@ async fn serve_journal_put(
 async fn serve_base_put(
     req: &mut HyperRequest<Incoming>,
     root: &Arc<PathBuf>,
+    access: &RequestLease,
 ) -> HyperResponse<HyperBody> {
     // The fingerprint is self-reported by a shared-key holder, who is fully
     // trusted; it selects a bound record and is not client authentication.
@@ -879,28 +941,29 @@ async fn serve_base_put(
         Err(_) => return hyper_response(StatusCode::BAD_REQUEST, "invalid sync base"),
     };
     let base_root = root.as_ref().clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let _scan_guard = manifest_lock().lock().map_err(|error| error.to_string())?;
-        let (current, skipped) = sync_core::build_manifest(&base_root);
-        drop(_scan_guard);
-        if !skipped.is_empty() {
-            return Err("receiver scan is incomplete".into());
-        }
-        let offered: Vec<ManifestEntry> = offered
-            .into_iter()
-            .filter_map(|entry| {
-                sync_core::is_peer_rel(&entry.rel).then_some(ManifestEntry {
-                    rel: entry.rel,
-                    size: entry.size,
-                    hash: entry.hash,
+    let result = access
+        .spawn_blocking(move || -> Result<(), String> {
+            let _scan_guard = manifest_lock().lock().map_err(|error| error.to_string())?;
+            let (current, skipped) = sync_core::build_manifest(&base_root);
+            drop(_scan_guard);
+            if !skipped.is_empty() {
+                return Err("receiver scan is incomplete".into());
+            }
+            let offered: Vec<ManifestEntry> = offered
+                .into_iter()
+                .filter_map(|entry| {
+                    sync_core::is_peer_rel(&entry.rel).then_some(ManifestEntry {
+                        rel: entry.rel,
+                        size: entry.size,
+                        hash: entry.hash,
+                    })
                 })
-            })
-            .collect();
-        let common = sync_core::common_baseline(&current, &offered);
-        sync_core::save_bound_peer_baseline(&base_root, &sender, common)
-            .map_err(|error| error.to_string())
-    })
-    .await;
+                .collect();
+            let common = sync_core::common_baseline(&current, &offered);
+            sync_core::save_bound_peer_baseline(&base_root, &sender, common)
+                .map_err(|error| error.to_string())
+        })
+        .await;
     match result {
         Ok(Ok(())) => hyper_response(StatusCode::OK, "ok"),
         Ok(Err(error)) => hyper_response(StatusCode::CONFLICT, error),
@@ -917,6 +980,7 @@ async fn serve_file(
     peer: IpAddr,
     method: &HyperMethod,
     query: &str,
+    access: &RequestLease,
 ) -> HyperResponse<HyperBody> {
     let Some(rel) = sync_core::query_param(query, "rel") else {
         return hyper_response(StatusCode::BAD_REQUEST, "missing rel");
@@ -926,10 +990,10 @@ async fn serve_file(
         return hyper_response(StatusCode::BAD_REQUEST, "bad path");
     };
     if method == HyperMethod::GET {
-        return serve_file_get(root, rel, full).await;
+        return serve_file_get(root, rel, full, access).await;
     }
     if method == HyperMethod::PUT {
-        return serve_file_put(req, root, app, peer, query, rel, full).await;
+        return serve_file_put(req, root, app, peer, query, (rel, full), access).await;
     }
     hyper_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
 }
@@ -940,6 +1004,7 @@ async fn serve_file_get(
     #[cfg_attr(not(unix), allow(unused_variables))] root: &Arc<PathBuf>,
     #[cfg_attr(not(unix), allow(unused_variables))] rel: String,
     #[cfg_attr(unix, allow(unused_variables))] full: PathBuf,
+    access: &RequestLease,
 ) -> HyperResponse<HyperBody> {
     #[cfg(not(unix))]
     let path = full.clone();
@@ -947,17 +1012,18 @@ async fn serve_file_get(
     let root_for_read = root.clone();
     #[cfg(unix)]
     let rel_for_read = rel.clone();
-    let file = match tokio::task::spawn_blocking(move || {
-        #[cfg(unix)]
-        {
-            sync_core::RootedTarget::resolve(&root_for_read, &rel_for_read, false)?.open_read()
-        }
-        #[cfg(not(unix))]
-        {
-            open_sync_file_no_follow(&path)
-        }
-    })
-    .await
+    let file = match access
+        .spawn_blocking(move || {
+            #[cfg(unix)]
+            {
+                sync_core::RootedTarget::resolve(&root_for_read, &rel_for_read, false)?.open_read()
+            }
+            #[cfg(not(unix))]
+            {
+                open_sync_file_no_follow(&path)
+            }
+        })
+        .await
     {
         Ok(Ok(file)) => tokio::fs::File::from_std(file),
         Ok(Err(_)) => return hyper_response(StatusCode::NOT_FOUND, "not found"),
@@ -987,8 +1053,8 @@ async fn serve_file_put(
     app: &tauri::AppHandle,
     peer: IpAddr,
     query: &str,
-    rel: String,
-    full: PathBuf,
+    (rel, full): (String, PathBuf),
+    access: &RequestLease,
 ) -> HyperResponse<HyperBody> {
     let prior = match req.headers().get(hyper::header::IF_MATCH) {
         None => None,
@@ -1041,7 +1107,7 @@ async fn serve_file_put(
     #[cfg(unix)]
     let rel_for_stage = rel.clone();
     let expected_hash_for_worker = expected_hash.clone();
-    let worker = tokio::task::spawn_blocking(move || {
+    let worker = access.spawn_blocking(move || {
         #[cfg(unix)]
         let mut staged = sync_core::StagedFile::begin_rooted(
             &root_for_stage,
@@ -1154,13 +1220,20 @@ async fn serve_file_put(
     let size = staged.size;
     let commit_root = root.clone();
     let commit_rel = rel.clone();
-    let commit_result = tokio::task::spawn_blocking(move || match prior {
-        Some((prior_size, prior_hash)) => {
-            staged.commit_replace(&commit_root, &commit_rel, prior_size, &prior_hash)
-        }
-        None => staged.commit(&full),
-    })
-    .await;
+    let commit_result = access
+        .spawn_blocking(move || {
+            let committed = match prior {
+                Some((prior_size, prior_hash)) => {
+                    staged.commit_replace(&commit_root, &commit_rel, prior_size, &prior_hash)
+                }
+                None => staged.commit(&full),
+            };
+            if !matches!(committed, Ok(sync_core::CommitOutcome::Unchanged)) {
+                note_served_vault_change();
+            }
+            committed
+        })
+        .await;
     match commit_result {
         Ok(Ok(outcome)) => {
             emit_log(
@@ -1434,7 +1507,8 @@ pub(super) fn spawn_when_ready<T: 'static>(
 
 /// Bound server shutdown. Dropping a runtime waits for every blocking task
 /// (a manifest walk, a staged receive) without limit; abandoned tasks finish
-/// on their own threads and still release their vault locks.
+/// on their own threads and hold their request's vault access lease
+/// (`RequestLease`) until they end.
 pub(super) const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) fn finish_server_runtime(runtime: tokio::runtime::Runtime) {

@@ -13,11 +13,14 @@ sudden-power-loss recovery still need native acceptance.
   (`src/lib/verifiedWrite.ts`). Duplication and single-file imports hold the
   copy in memory, so a source above 512 MiB is refused before it is read.
 - ZIP import rejects an archive before decompression when its central directory
-  has unsafe paths, ZIP64 metadata, more than 10,000 entries, an archive above
-  256 MiB, an entry above 64 MiB, or more than 512 MiB expanded data. The
-  importer rejects symbolic-link members and normalizes every accepted path
-  component to Mesa's Windows-safe vault naming rules.
-  The bounded archive then decompresses asynchronously; each decoded entry must
+  has unsafe paths, ZIP64 metadata (sentinel fields or a ZIP64 locator), end
+  record entry counts that disagree, a directory that does not end exactly at
+  the end record, more than 10,000 entries, an archive above 256 MiB, an entry
+  above 64 MiB, or more than 512 MiB expanded data. The importer rejects
+  symbolic-link members and normalizes every accepted path component to
+  Mesa's Windows-safe vault naming rules.
+  The bounded archive then decompresses asynchronously; the decoder decodes
+  only planned names with their planned sizes, and each decoded entry must
   match the preflight size before Mesa writes it. This prevents an archive bomb
   from becoming a renderer freeze or an unbounded import. The status bar shows
   each source and can cancel a queued or worker-backed decode; Mesa stops
@@ -46,8 +49,14 @@ sudden-power-loss recovery still need native acceptance.
 - In-flight artifacts are dot-prefixed siblings (`.name.ext.mesa-save-…tmp`,
   `.name.ext.mesa-backup-…tmp`, `.name.ext.mesa-rescue-…tmp`), so the vault
   scan, the file watcher, the sidebar, the graph, and device sync never see
-  Mesa's write machinery. The native command creates its own hidden siblings
-  after checking the approved vault. The compatibility and recovery paths grant
+  Mesa's write machinery. When the full artifact name would pass the 255-byte
+  name limit, the target part is shortened to `{prefix}~{hash}` (the longest
+  prefix that fits, cut at a character boundary, and 16 hex digits of the
+  SHA-256 of the full name), so a file with a long name still saves. The one
+  artifact grammar parses both forms; recovery maps a shortened name back to
+  the existing file whose name hashes to it, and when that file is gone the
+  kept original restores under the shortened visible name. The native command
+  creates its own hidden siblings after checking the approved vault. The compatibility and recovery paths grant
   their filesystem plugin each exact hidden artifact path inside that vault.
 - Crash recovery runs when a vault opens. `src/lib/writeRecovery.ts` makes the
   plan, and `recoverWriteArtifacts` in `src/lib/vaultRecovery.ts` applies the plan:
@@ -93,7 +102,11 @@ sudden-power-loss recovery still need native acceptance.
   commit, after backup/temp validation. A concurrent rewrite detected before
   Mesa attempts the target commit is preserved exactly; rollback never writes
   the old baseline over a target Mesa has not touched. The unsaved edits stay
-  in the editor.
+  in the editor. When the file was deleted or renamed outside Mesa, Retry
+  asks before it creates the file again from the unsaved text, with a
+  missing-target precondition, so it never replaces a file that appeared
+  meanwhile; Use disk copy asks before it discards the unsaved text and
+  removes the entry.
 - `persistVerifiedBytes` supports an optimistic-concurrency precondition:
   expected current bytes for an update, or an expected-missing target for a
   create. The desktop bridge sends a SHA-256 digest and length of expected
@@ -201,7 +214,9 @@ Two operations that LOOK like text operations are held to the same rule:
   destination-exists check before an overwrite-capable filesystem rename. A
   concurrently created destination is preserved. Case-only renames use two
   native no-replace hops so case-insensitive filesystems can still change
-  spelling without treating the destination as overwrite authority. The
+  spelling without treating the destination as overwrite authority. A rename
+  moves the directory entry only and never reads the file's bytes, so a large
+  file renames at once and a file Mesa cannot read still renames. The
   intermediate name is a `rescue` artifact, so if Mesa stops between the hops,
   crash recovery restores the original name. The store's `renameNote` uses it
   for every file type and preserves the file's real extension. Markdown note renames
@@ -226,7 +241,9 @@ Two operations that LOOK like text operations are held to the same rule:
   `.mesa-trash/` recovery area on the same vault volume and removes them from
   the workspace only after that move succeeds. A locked file, permission error,
   unavailable volume, or occupied recovery destination fails closed and leaves
-  the workspace state unchanged. The recovery area is dot-prefixed, so normal
+  the workspace state unchanged. The source must exist before any recovery
+  folder is created, and a failed move removes the empty folders it created,
+  so the list never shows a deleted folder that cannot be restored. The recovery area is dot-prefixed, so normal
   vault scan, watch, graph, and sync paths ignore it. The contextual Deleted files dialog includes a
   recovery storage view that lists hidden files and whole deleted folders.
   Folder deletions restore as one folder entry, not as a pile of individual
@@ -439,13 +456,24 @@ above the 8 MiB automatic text limit. Single bounded byte reads and range reads
 (`vault_read_range`, ≤ 1 MiB from an offset no larger than the file) have the
 same visible-path rule, so `.git`, `.env` and recovery storage are not
 renderer-readable. Reads open each file once without following a final link
-or blocking on a FIFO, then check its type and size on that handle. On Windows
+or blocking on a FIFO, then check its type and size on that handle. A cloud
+file whose data is not on this device (Windows recall attributes; macOS
+`SF_DATALESS`, as for an evicted iCloud Drive file) is never opened by
+background reads: text indexing marks it online-only, fingerprints miss, byte
+and range reads refuse with `online-only:`, and sync reports a scan error.
+Reading those flags does not download the file. On Windows
 a reparse point passes only when its tag keeps the data at that path: cloud
 placeholders (OneDrive Files On-Demand and other Cloud Files providers), Data
 Deduplication and WOF compression. Symlinks, junctions, mount points, every
 other name-surrogate tag and unknown tags are refused, by one shared classifier
 (`platform_fs.rs`) used by reads, saves, sync, rename and recovery. A hidden
-folder inside an approved vault cannot be approved as a separate vault. Approved
+folder inside an approved vault cannot be approved as a separate vault. The
+approval record is rebuilt from a fresh folder-dialog grant only when it is
+damaged (invalid JSON or over its 1 MiB limit); a record that cannot be read
+(permissions, a file held by another process, I/O) fails the approval and
+keeps every other vault and Pi consent. A pending Deep Research record blocks
+saves only when it lies in the target's folder or above it up to the
+outermost approved vault that contains it. Approved
 roots are compared by one key per folder: forward slashes, and on Windows
 lowercase without the `\\?\` prefix that path resolution adds, so the plain and
 resolved spellings of one folder always match. The prefix is dropped only when
@@ -475,7 +503,9 @@ Native atomic saves and received sync replacements preserve the existing file
 owner/group, permission bits, access ACL and extended attributes through held
 file handles. A preservation failure stops publication. New files and temporary
 stages use mode 0600; macOS inherited ACL grants are removed before bytes are
-written. The vault folder itself keeps its own ACL. On a filesystem without
+written. The vault folder itself keeps its own ACL. The target is opened for
+this copy without following a link or blocking on a FIFO, and must be a
+regular file, so a target swapped at that moment fails the save at once. On a filesystem without
 extended ACL support (FAT, exFAT, many SMB shares) there is no inherited grant
 to remove, so saves and sync continue. These controls do not lock out existing external handles or guarantee
 Windows directory-metadata power-loss durability. Native regression tests cover

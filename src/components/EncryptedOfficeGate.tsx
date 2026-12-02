@@ -6,7 +6,7 @@ import { inspectOfficeProtection, WrongPasswordError } from "../lib/officeCrypto
 import type { VaultFile } from "../types";
 import { FileFallbackView } from "./FileFallbackView";
 import { Modal } from "./Modal";
-import { encryptedSource, OfficeByteSourceContext, PLAIN_SOURCE, primedSource, type OfficeByteSource } from "./officeByteSource";
+import { encryptedSource, OfficeByteSourceContext, PLAIN_SOURCE, primedSource, type OfficeByteSource, type OfficeOpenLimit } from "./officeByteSource";
 
 /** Wrong passwords allowed per prompt; closing and reopening the file starts again (no lockout). */
 const MAX_PASSWORD_ATTEMPTS = 20;
@@ -25,12 +25,21 @@ type CryptoClientFactory = () => OfficeCryptoClient;
  * decrypted package through `OfficeByteSourceContext`. The password stays in
  * the decryption worker of this open file only and is dropped on close.
  */
-export function EncryptedOfficeGate({ file, children, createClient = createOfficeCryptoClient }: {
+export function EncryptedOfficeGate({ file, children, limit, createClient = createOfficeCryptoClient }: {
   file: VaultFile | undefined;
   children: ReactNode;
+  limit: OfficeOpenLimit;
   createClient?: CryptoClientFactory;
 }) {
-  const path = file?.path;
+  // The size refusal is decided when a file is first shown. A file that
+  // grows later (Mesa's own save, an outside change) never closes an open
+  // editor: its changed-on-disk handling keeps the edits.
+  const over = file?.size !== undefined && file.size > limit.maxBytes;
+  const [decided, setDecided] = useState({ path: file?.path, tooLarge: over });
+  const current = decided.path === file?.path ? decided : { path: file?.path, tooLarge: over };
+  const tooLarge = current.tooLarge && over;
+  if (decided.path !== current.path || decided.tooLarge !== tooLarge) setDecided({ path: current.path, tooLarge });
+  const path = tooLarge ? undefined : file?.path;
   const [gate, setGate] = useState<Gate>({ phase: "checking" });
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -62,6 +71,7 @@ export function EncryptedOfficeGate({ file, children, createClient = createOffic
     };
   }, [path]);
 
+  if (file && tooLarge) return <FileFallbackView file={file} notice={limit.notice} />;
   if (!file || !path || gate.phase === "checking") return gate.phase === "checking" && file ? <div className="editor-empty">Opening…</div> : <>{children}</>;
   if (gate.phase === "open") {
     return (

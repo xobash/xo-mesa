@@ -15,11 +15,14 @@ pub use filesystem::*;
 
 #[path = "sync_journal.rs"]
 mod journal;
+#[path = "sync_journal_store.rs"]
+mod journal_store;
 #[path = "sync_paths.rs"]
 mod paths;
 #[path = "sync_wire.rs"]
 mod wire;
 pub use journal::*;
+pub use journal_store::*;
 pub use paths::*;
 pub use wire::*;
 
@@ -694,11 +697,43 @@ fn walk_rooted(
                     stack.push(next);
                 }
             }
+            // An online-only cloud file is reported, never hashed or omitted.
+            libc::S_IFREG if walked_file_is_online_only(&stat, &rel) => {
+                errors.push((rel, platform_fs::NOT_DOWNLOADED_SYNC_ERROR.to_string()))
+            }
             libc::S_IFREG => out.push((rel.clone(), root.join(rel))),
             _ => {}
         }
     }
     true
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Vault-relative paths the walk treats as online-only cloud files.
+    pub(crate) static ONLINE_ONLY_WALK_FAKE: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// True when a regular file met by the Unix walk has no data on this device
+/// (macOS `SF_DATALESS`). Read from the walk's own no-follow stat, so the
+/// file is never opened.
+#[cfg(unix)]
+fn walked_file_is_online_only(stat: &libc::stat, rel: &str) -> bool {
+    #[cfg(test)]
+    if ONLINE_ONLY_WALK_FAKE.with(|fake| fake.borrow().contains(rel)) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = rel;
+        platform_fs::flags_are_dataless(stat.st_flags)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (stat, rel);
+        false
+    }
 }
 
 // === Manifest ============================================================

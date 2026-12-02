@@ -155,12 +155,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `args` are the release arguments of each platform. On Windows the
+          # launcher itself adds the release target triple and the MSI and NSIS
+          # bundles (scripts/dev.mjs, scripts/tauri-targets.mjs).
           - os: windows-latest
             name: windows
+            args: ''
           - os: macos-latest
             name: macos
+            args: --target universal-apple-darwin
           - os: ubuntu-latest
             name: linux
+            args: --bundles appimage,deb
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -192,11 +198,10 @@ jobs:
             libayatana-appindicator3-dev
       - run: npm ci --ignore-scripts
       - run: npm rebuild esbuild
+      # The command a release runs: Mesa's launcher, the locked Tauri CLI and
+      # each platform's own packaging tools. No wrapper action.
       - name: Build the desktop app
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
-        # Windows builds the same target triple as release (scripts/tauri-targets.mjs).
-        with:
-          args: ${{ matrix.name == 'macos' && '--target universal-apple-darwin' || matrix.name == 'windows' && '--target x86_64-pc-windows-msvc --bundles msi,nsis' || '' }}
+        run: npm run mesa:build -- ${{ matrix.args }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: mesa-${{ matrix.name }}

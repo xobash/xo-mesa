@@ -278,3 +278,20 @@ it("shows legacy .xls cells read-only in the shared grid and explains flat .fods
   await act(async () => root.render(<MediaView rel="old/Plan.fods" />));
   await vi.waitFor(() => expect(host.textContent).toContain("flat XML"));
 });
+
+it("reloads a failed player when the file finishes writing (its modification time changes)", () => {
+  const original = state.fileFor;
+  try {
+    let mtime = 1;
+    state.fileFor = (rel: string) => ({ ...original(rel), mtime });
+    root = createRoot(host);
+    act(() => root.render(<MediaView rel="Talk.mp3" />));
+    act(() => { host.querySelector("audio")!.dispatchEvent(new Event("error")); });
+    expect(host.querySelector("audio")).toBeNull();
+    mtime = 2;
+    act(() => root.render(<MediaView rel="Talk.mp3" />));
+    expect(host.querySelector("audio")).not.toBeNull();
+  } finally {
+    state.fileFor = original;
+  }
+});

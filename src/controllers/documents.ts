@@ -39,7 +39,7 @@ import {
   TextSaveCoordinator
 } from "../lib/textSaveCoordinator";
 
-import type { VaultPort } from "./vaultExternalFiles";
+import { unreadableReasonsUpdate, type VaultPort } from "./vaultExternalFiles";
 import type { AppState } from "../storeTypes";
 
 interface Dependencies extends VaultPort {
@@ -349,18 +349,10 @@ export function createDocumentController({ get, set, getGeneration, textSaves, c
               );
             }
             const note = state.notes[relPath] ?? buildNotes(state.files, new Map([[relPath, text]]), new Set([relPath]))[relPath];
-            const reason = state.unreadableTextReasons[relPath];
-            const unreadableTextReasons = reason ? { ...state.unreadableTextReasons } : state.unreadableTextReasons;
-            if (reason) delete unreadableTextReasons[relPath];
             set({
               ...(bounded === state.contentCache ? {} : { contentCache: bounded }),
               ...(note && !state.notes[relPath] ? { notes: { ...state.notes, [relPath]: note } } : {}),
-              ...(reason ? {
-                unreadableTextReasons,
-                unindexedTextFiles: Math.max(0, state.unindexedTextFiles - 1),
-                skippedTextFiles: Math.max(0, state.skippedTextFiles - (reason === "skipped" ? 1 : 0)),
-                failedTextFiles: Math.max(0, state.failedTextFiles - (reason === "failed" ? 1 : 0)),
-              } : {}),
+              ...unreadableReasonsUpdate(state.unreadableTextReasons, { remove: [relPath] }),
             });
           }
           return getGeneration() === generation && get().vaultPath === root

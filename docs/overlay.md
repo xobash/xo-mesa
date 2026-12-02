@@ -72,7 +72,7 @@ and it holds for most of the overlay, but not all of it.
 | Pi, Research | the vault (notes it writes) | yes | yes |
 | **Scratchpad** | vault-scoped local draft; editable daily Markdown document after Save | saved document only | saved document only |
 | **Whiteboard** | vault-scoped local draft; editable board JSON document after Save | saved document only | saved document only |
-| Window layout | browser storage (`mesa:overlayWins`) | no | — |
+| Window layout | browser storage (`mesa:overlayWins`), stored 250 ms after a move or resize stops, and at once when the overlay or the page closes | no | — |
 
 The Scratchpad and the Whiteboard are scratch space on purpose. They are the
 back of an envelope: instant, per-device, no file created in your vault for a
@@ -85,7 +85,8 @@ content. Mesa saves it as the stable editable document
 syncs, appears in the file tree, and uses normal verified-write recovery.
 Whiteboard saves its editable strokes as `Whiteboard/Board.mesa-board.json`.
 Mesa reloads that board document, and an older local raster can remain as its
-background during the first save. The board document syncs and is recoverable;
+background during the first save. That picture is decoded once and drawn under
+each stroke as it is drawn, without flicker (`Whiteboard.test.tsx`). The board document syncs and is recoverable;
 PNG export is no longer the persistence format.
 
 Drafts belong to the vault and selected day. Refreshing the file list does not

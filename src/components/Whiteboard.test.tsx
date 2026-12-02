@@ -83,3 +83,32 @@ it("does not re-parse the board when a re-render leaves its content unchanged", 
   expect(host.querySelector('button[aria-label="Pen #7259cc"]')!.className).toContain("on");
   expect(parse).not.toHaveBeenCalled();
 });
+
+it("decodes a migrated picture background once and draws it on every stroke move without flicker", async () => {
+  const images: Array<{ onload: (() => void) | null; src: string }> = [];
+  vi.stubGlobal("Image", class {
+    onload: (() => void) | null = null;
+    src = "";
+    constructor() { images.push(this); }
+  });
+  vi.mocked(parseBoardDocument).mockReturnValue({ version: 1, strokes: [], background: "data:image/png;base64,AAAA" });
+  const ctx = HTMLCanvasElement.prototype.getContext as unknown as { getMockImplementation(): () => Record<string, unknown> };
+  const base = ctx.getMockImplementation();
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(() => ({
+    ...base(),
+    drawImage: () => calls.push("drawImage"),
+  }) as unknown as CanvasRenderingContext2D);
+  act(() => root.render(<Whiteboard />));
+  await act(async () => { for (const image of images) image.onload?.(); });
+  const canvas = host.querySelector<HTMLCanvasElement>('canvas[aria-label="Whiteboard drawing"]')!;
+  act(() => { canvas.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 5, clientY: 5 })); });
+  calls.length = 0;
+  for (let i = 1; i <= 5; i++) {
+    act(() => { canvas.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 5 + i, clientY: 5 + i })); });
+  }
+  expect(images).toHaveLength(1);
+  // Each move clears and redraws the picture in the same frame, never a blank canvas.
+  expect(calls.filter((c) => c === "drawImage")).toHaveLength(5);
+  expect(calls.lastIndexOf("drawImage")).toBeGreaterThan(calls.lastIndexOf("clearRect(0,0,400,300)"));
+  vi.mocked(parseBoardDocument).mockRestore();
+});

@@ -86,6 +86,15 @@ is as follows:
 
 Viewing is always permitted when the package opens.
 
+Each editor's open limit (Word and Excel 64 MiB, PowerPoint the 256 MiB
+package limit, RTF 8 MiB) is checked against the file's catalog size before
+the first read, so a larger file goes straight to its details view without
+being read into memory (`EncryptedOfficeGate.test.tsx`,
+`SpreadsheetView.test.tsx`, `RtfView.test.tsx`). The editors check the bytes
+again after the read. The size is checked only when a file is first shown: a
+document that is already open stays open if its file later grows past the
+limit, and the editor's changed-on-disk handling keeps any unsaved edits.
+
 Every surface picks a file's viewer through one route (`FileKindView.tsx`):
 the main pane, detached document windows and the browser-demo popout. So a
 workbook, Word file, deck, OpenDocument file or RTF file shows the same viewer
@@ -474,6 +483,11 @@ it did not change.
 - Rename sheet checks Excel's naming rules and refuses when a formula, a
   defined name or another part mentions the sheet; Excel, which updates
   references, should rename it then.
+- The "Cell contents" bar and the sheet-name field commit on Enter and when
+  they lose focus (another cell, a sheet tab, another pane), through the same
+  checks; Escape is the only cancel. A refused name keeps the field open with
+  the reason (`SpreadsheetView.test.tsx`; the `.ods` bar in
+  `OpenDocumentView.test.tsx`).
 - Add sheet appends an empty worksheet: a new part, its workbook
   relationship, its content-type override and its `<sheet>` entry. The
   document properties (`docProps/app.xml`) keep their old sheet list; Excel
@@ -535,10 +549,14 @@ writes them. The file details view shows a **Content** tab (default) next to
   labels and the cached result of each formula, formatted through the `.xlsx`
   number-format code (dates as ISO 8601). Shown in the shared `DataGrid`,
   read-only. At most 1,000,000 cells; Excel 5/95 is refused; chart and macro
-  sheets are listed as not shown.
+  sheets are listed as not shown. Two sheets that start at the same record,
+  sheets whose records overlap, and a cell past column 256 (IV) are refused as
+  damaged.
 - **PowerPoint** (`pptBinary.ts`, [MS-PPT]): `Current User` → edit chain
   (loop-checked) → persist directory → slide list; each slide's title, body
-  and text boxes in order, and its speaker notes.
+  and text boxes in order, and its speaker notes. An edit chain that names a
+  persist directory twice, persist directories that overlap, and two list
+  entries for the same slide or notes page are refused as damaged.
 - **Encryption**: Word `fEncrypted`/`fObfuscated`, Excel `FILEPASS`,
   PowerPoint's encrypted header token or encryption reference, and
   `EncryptionInfo`/`EncryptedPackage` streams each show "password-protected"

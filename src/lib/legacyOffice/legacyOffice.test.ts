@@ -8,7 +8,7 @@ import { openXlsx } from "../ooxml/xlsxOpen";
 import { openPresentation } from "../pptx/pptxSession";
 import { decodeXmlPart } from "../ooxml/xmlScan";
 import {
-  biffRecord, buildCfb, buildDoc, buildDocStreams, buildPpt, buildXls, buildXlsWorkbookStream, fatEntryOffset, rkInt,
+  biffRecord, buildCfb, buildDoc, buildDocStreams, buildPpt, buildPptStreams, buildXls, buildXlsWorkbookStream, fatEntryOffset, rkInt,
 } from "./fixtures/legacyFixtures";
 
 function put32(b: Uint8Array, at: number, v: number): void {
@@ -269,4 +269,135 @@ it("opens an .xls whose shared-string table holds 130,000 strings", () => {
   const bytes = buildXls([{ name: "Data", cells: [{ kind: "sst", row: 0, col: 0, index: 129_999 }] }], { strings, sstRecordBytes: 8000 });
   const content = openLegacyOffice(bytes, "xls");
   expect(JSON.stringify(content)).toContain("s129999");
+});
+
+/** Offsets of the BOUNDSHEET records in a workbook stream's globals. */
+function boundsheetOffsets(stream: Uint8Array): number[] {
+  const out: number[] = [];
+  const view = new DataView(stream.buffer, stream.byteOffset);
+  for (let at = 0; at + 4 <= stream.length;) {
+    const type = view.getUint16(at, true);
+    if (type === 0x0085) out.push(at);
+    if (type === 0x000a) break;
+    at += 4 + view.getUint16(at + 2, true);
+  }
+  return out;
+}
+
+const BOF_SHEET = [0, 6, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+describe("Excel 97-2003 hostile sheet lists", () => {
+  it("refuses two sheets that start at the same record", () => {
+    const stream = buildXlsWorkbookStream([
+      { name: "A", cells: [{ kind: "rk", row: 0, col: 0, rk: rkInt(1) }] },
+      { name: "B", cells: [{ kind: "rk", row: 0, col: 0, rk: rkInt(2) }] },
+    ]);
+    const [first, second] = boundsheetOffsets(stream);
+    put32(stream, second + 4, new DataView(stream.buffer, stream.byteOffset).getUint32(first + 4, true));
+    const error = refusal(() => openLegacyOffice(buildCfb([{ name: "Workbook", data: stream }]).bytes, "xls"));
+    expect(error.reason).toBe("malformed");
+    expect(error.message).toMatch(/same place/);
+  });
+
+  it("refuses sheets whose record ranges overlap, before re-reading them", () => {
+    const nested = 16;
+    const name = (i: number) => [1, 0, 65 + i];
+    const globalsLength = 20 + nested * (4 + 9) + 4;
+    const globals = [
+      biffRecord(0x0809, BOF_SHEET),
+      ...Array.from({ length: nested }, (_, i) => biffRecord(0x0085, [...[0, 0, 0, 0], 0, 0, ...name(i)])),
+      biffRecord(0x000a, []),
+    ];
+    const body = [
+      ...Array.from({ length: nested }, () => biffRecord(0x0809, BOF_SHEET)),
+      ...Array.from({ length: 500 }, () => biffRecord(0x0001, [])),
+      ...Array.from({ length: nested }, () => biffRecord(0x000a, [])),
+    ];
+    const parts = [...globals, ...body];
+    const stream = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const part of parts) { stream.set(part, at); at += part.length; }
+    expect(globals.reduce((n, p) => n + p.length, 0)).toBe(globalsLength);
+    boundsheetOffsets(stream).forEach((offset, i) => put32(stream, offset + 4, globalsLength + i * 20));
+    const error = refusal(() => openLegacyOffice(buildCfb([{ name: "Workbook", data: stream }]).bytes, "xls"));
+    expect(error.reason).toBe("malformed");
+    expect(error.message).toMatch(/overlap/);
+  });
+
+  it("refuses a cell column past the BIFF8 limit", () => {
+    const bytes = buildXls([{ name: "Data", cells: [{ kind: "rk", row: 0, col: 16384, rk: rkInt(1) }, { kind: "rk", row: 1, col: 0, rk: rkInt(2) }] }]);
+    const error = refusal(() => openLegacyOffice(bytes, "xls"));
+    expect(error.reason).toBe("malformed");
+    expect(error.message).toMatch(/column/);
+  });
+});
+
+/** A PowerPoint stream of `dirs` persist directories laid on one grid, so
+ *  each directory's body also covers every later one, plus one edit per
+ *  entry of `editDirs` (the directory index each edit names). */
+function persistChain(dirs: number, editDirs: readonly number[]): Uint8Array {
+  const spacing = 1504; // a directory header read as an entry skips exactly 375 words
+  const region = dirs * spacing;
+  const doc = new Uint8Array(region + editDirs.length * 36);
+  const view = new DataView(doc.buffer);
+  for (let i = 0; i < dirs; i++) {
+    view.setUint16(i * spacing + 2, 0x1772, true);
+    view.setUint32(i * spacing + 4, region - i * spacing - 8, true);
+  }
+  let previous = 0;
+  editDirs.forEach((dir, k) => {
+    const at = region + k * 36;
+    view.setUint16(at + 2, 0x0ff5, true);
+    view.setUint32(at + 4, 28, true);
+    view.setUint32(at + 16, previous, true);
+    view.setUint32(at + 20, dir * spacing, true);
+    view.setUint32(at + 24, 1, true);
+    previous = at;
+  });
+  const current = new Uint8Array(28);
+  const cv = new DataView(current.buffer);
+  cv.setUint16(2, 0x0ff6, true);
+  cv.setUint32(4, 20, true);
+  cv.setUint32(8, 20, true);
+  cv.setUint32(12, 0xe391c05f, true);
+  cv.setUint32(16, previous, true);
+  return buildCfb([{ name: "Current User", data: current }, { name: "PowerPoint Document", data: doc }]).bytes;
+}
+
+describe("PowerPoint 97-2003 hostile persist data", () => {
+  it("refuses edits that name the same persist directory twice", () => {
+    const error = refusal(() => openLegacyOffice(persistChain(1, [0, 0]), "ppt"));
+    expect(error.message).toMatch(/persist directory more than once/);
+  });
+
+  it("refuses persist directories whose ranges overlap", () => {
+    const error = refusal(() => openLegacyOffice(persistChain(8, [0, 1, 2, 3, 4, 5, 6, 7]), "ppt"));
+    expect(error.message).toMatch(/overlap/);
+  });
+
+  it("refuses two list entries that name the same slide", () => {
+    const streams = buildPptStreams([{ title: "One", body: "a" }, { title: "Two", body: "b" }]);
+    const doc = streams.find((s) => s.name === "PowerPoint Document")!.data;
+    const view = new DataView(doc.buffer, doc.byteOffset);
+    const atoms: number[] = [];
+    for (let at = 0; at + 8 <= doc.length; at++) if (view.getUint16(at + 2, true) === 0x03f3 && view.getUint32(at + 4, true) === 20) atoms.push(at);
+    expect(atoms).toHaveLength(2);
+    view.setUint32(atoms[1] + 8, view.getUint32(atoms[0] + 8, true), true);
+    const error = refusal(() => openLegacyOffice(buildCfb(streams).bytes, "ppt"));
+    expect(error.message).toMatch(/same slide/);
+  });
+});
+
+describe("legacy content with very many items", () => {
+  it("reads a slide with 200,000 paragraphs", () => {
+    const content = openLegacyOffice(buildPpt([{ title: "T", body: "a\r".repeat(200_000) }]), "ppt");
+    if (content.kind !== "powerpoint") throw new Error("not powerpoint");
+    expect(content.presentation.slides[0].body).toHaveLength(200_000);
+  });
+
+  it("copies a Word table of 200,000 one-cell rows", () => {
+    const rows = Array.from({ length: 200_000 }, (_, i) => [`r${i}`]);
+    const bytes = buildEditableCopy({ kind: "word", document: { blocks: [{ kind: "table", rows }] } });
+    expect(bytes.length).toBeGreaterThan(0);
+  }, 30000);
 });
