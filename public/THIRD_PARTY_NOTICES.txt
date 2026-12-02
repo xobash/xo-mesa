@@ -1,8 +1,8 @@
 Mesa third-party notices
 Generated from installed, locked dependencies. Mesa's own MIT license is separate.
 package-lock-sha256: 63146bbefdfd51b8622ed0db3e035ce8fd50e7c508adcf7eaa818898169f9739
-Cargo-lock-sha256: 7df9f875ee3a825b4b3a69fe5953036d4e8042f6bb8c3bcd4f58a665c141b1a8
-native-notices-sha256: 0bc29aaf70658787ed9cb78b7e0d8a1b12f98eec8386a08409898b959ab3bbac
+Cargo-lock-sha256: c14272e7733c7c0d88931346e79f05ae4e65e61f1bc11ae7df53c1fbeef0f109
+native-notices-sha256: 24e3e5b435e05ff0134751ef2941d50eb7466a380e3ba1a9830ce0fda7d87f6e
 
 Frontend runtime dependencies (package-lock.json)
 
@@ -53445,7 +53445,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-pin-project-lite@0.2.17
+pin-project-lite@0.2.19
 License: Apache-2.0 OR MIT
 Desktop targets: x86_64-apple-darwin, x86_64-pc-windows-msvc, x86_64-unknown-linux-gnu
 
